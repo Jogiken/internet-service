@@ -1,0 +1,52 @@
+# deploy/freeradius/sites-enabled/default
+#
+# Minimized replacement for the stock `default` virtual server. Mounted at
+# /etc/raddb/sites-enabled/default (a real file here, not a symlink, so it
+# overrides the stock sites-available/default entirely — see README.md).
+#
+# Only what this deployment needs: accept EAP over RADIUS from strongSwan,
+# resolve the inner EAP-MSCHAPv2 exchange against the `radcheck` NT-Password
+# looked up via the `sql` module. No accounting, no proxying, no non-EAP
+# auth methods.
+
+server default {
+
+listen {
+    type   = auth
+    ipaddr = *
+    port   = 1812
+}
+
+authorize {
+    # Let the eap module split multi-fragment EAP-Message conversations off
+    # early (it returns "ok" once it has enough to proceed without needing
+    # another SQL round trip for every fragment).
+    eap {
+        ok = return
+    }
+
+    # Fetch NT-Password check items for the final MSCHAPv2 validation.
+    sql
+
+    if (!ok) {
+        reject
+    }
+}
+
+authenticate {
+    # Invoked by rlm_eap_mschap for the inner MS-CHAPv2 check against the
+    # NT-Password fetched above.
+    Auth-Type MS-CHAP {
+        mschap
+    }
+
+    eap
+}
+
+post-auth {
+    Post-Auth-Type REJECT {
+        # No extra logging beyond FreeRADIUS's default reject log.
+    }
+}
+
+}

@@ -1,0 +1,64 @@
+#!/usr/sbin/nft -f
+# /etc/nftables.conf
+#
+# Host base ruleset. Applies whether pba-manager runs as a bare systemd
+# daemon or as the containerized pba-agent (network_mode: host + NET_ADMIN).
+#
+# The "pba" chain inside "table ip pba_nat" is managed exclusively by
+# pba-manager and must not contain static rules. It is intentionally its
+# own table — NOT "ip nat" — because Docker's iptables-nft backend also
+# owns a table of that name; sharing it causes rule conflicts and
+# accidental flushes across container/daemon restarts.
+# (docs/containerization-migration.md §4)
+#
+# Also note: this file does NOT "flush ruleset". A blanket flush would
+# delete Docker's own bridge/NAT/port-publish rules on every reload. Instead
+# each table this file owns is flushed individually before being redefined.
+
+add table inet filter
+delete table inet filter
+table inet filter {
+    chain input {
+        type filter hook input priority filter;
+        policy drop;
+
+        ct state established,related accept
+        iif lo accept
+
+        # IKEv2/IPsec
+        udp dport { 500, 4500 } accept
+
+        # SSH (restrict source if possible)
+        tcp dport 22 accept
+    }
+
+    chain forward {
+        type filter hook forward priority filter;
+        policy drop;
+
+        ct state established,related accept
+        # Allow VPN clients to reach the internet via ens3
+        ip saddr 100.64.1.0/24 oifname "ens3" accept
+    }
+
+    chain output {
+        type filter hook output priority filter;
+        policy accept;
+    }
+}
+
+add table ip pba_nat
+delete table ip pba_nat
+table ip pba_nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat;
+        policy accept;
+
+        # pba-manager writes SNAT rules into the pba chain.
+        jump pba
+    }
+
+    chain pba {
+        # Managed by pba-manager. Do not add static rules here.
+    }
+}

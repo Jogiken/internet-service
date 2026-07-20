@@ -1,0 +1,21 @@
+# deploy/nginx/fastcgi-php.snippet — common fastcgi params for proxying to
+# the `web` php-fpm container (port 9000). Included from both
+# http-only.conf.template and tls.conf.template so REMOTE_ADDR handling stays
+# in one place (docs/containerization-migration.md §3, §13: rate limiting in
+# web/index.php keys off REMOTE_ADDR, so it must reflect the real client IP
+# and never X-Forwarded-For).
+
+fastcgi_pass    web:9000;
+fastcgi_index   index.php;
+
+include         fastcgi_params;
+
+fastcgi_param   SCRIPT_FILENAME  $document_root$fastcgi_script_name;
+
+# Explicit REMOTE_ADDR: do not rely on fastcgi_params' default resolution and
+# never substitute X-Forwarded-For here (no trusted proxy in front of nginx).
+fastcgi_param   REMOTE_ADDR      $remote_addr;
+
+fastcgi_param   HTTPS            $https if_not_empty;
+
+fastcgi_read_timeout 30s;

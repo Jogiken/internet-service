@@ -1,0 +1,66 @@
+# deploy/prometheus/alerts.yml
+# docs/containerization-migration.md §10 Phase 2 step 6: cert expiry,
+# reconcile failures, pool exhaustion, controller down.
+
+groups:
+  - name: pba-manager
+    rules:
+      - alert: PBAControllerDown
+        expr: up{job="pba-controller"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "pba-controller target is down"
+          description: >-
+            Prometheus has not been able to scrape pba-controller:9102 for
+            2 minutes. VPN port allocation is likely broken
+            (docs/containerization-migration.md §2).
+
+      - alert: PBAAgentDown
+        expr: up{job="pba-agent"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "pba-agent target is down"
+          description: >-
+            Prometheus has not been able to scrape pba-agent (host.docker.internal:9101)
+            for 2 minutes. nftables SNAT rules will stop following lease
+            changes (docs/containerization-migration.md §2, §3).
+
+      - alert: PBAPoolNearlyExhausted
+        expr: pba_free_ratio < 0.10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PBA port pool free ratio below 10%"
+          description: >-
+            pba_free_ratio={{ $value | printf "%.3f" }}. New VPN connections
+            may soon fail to allocate a port block.
+
+      # TODO: certificate-expiry alert. As of 2026-07-20 no component
+      # exports a cert-days-remaining gauge (docs/containerization-migration.md
+      # §4/§10 flag this as a known gap). Options once implemented:
+      #   - a small gauge (e.g. `pba_cert_expiry_seconds`) exported by the
+      #     strongswan container reading /etc/swanctl/x509/cert.pem, or
+      #   - a blackbox_exporter TLS probe against the nginx :443 endpoint.
+      # Wire it as:
+      # - alert: PBACertificateExpiringSoon
+      #   expr: (pba_cert_expiry_seconds - time()) < 14 * 86400
+      #   for: 1h
+      #   labels: { severity: warning }
+      #   annotations:
+      #     summary: "TLS/IKEv2 certificate expires within 14 days"
+
+      # TODO: reconcile-failure alert. internal/metrics/metrics.go (as of
+      # 2026-07-20) has no counter for failed reconcile runs — doAllocate /
+      # doReconcile in cmd/pba-manager/main.go currently only `log.Printf` on
+      # error. Add a counter (e.g. `pba_reconcile_errors_total`) and wire:
+      # - alert: PBAReconcileFailing
+      #   expr: increase(pba_reconcile_errors_total[15m]) > 0
+      #   for: 0m
+      #   labels: { severity: warning }
+      #   annotations:
+      #     summary: "pba-manager reconcile loop is failing"

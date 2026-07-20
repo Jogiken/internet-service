@@ -1,0 +1,67 @@
+# deploy/freeradius/mods-available/sql
+#
+# rlm_sql configuration for the `radius` PostgreSQL database. Mounted at
+# /etc/raddb/mods-available/sql; enable it by also mounting
+# deploy/freeradius/mods-enabled/sql (a symlink to this file) at
+# /etc/raddb/mods-enabled/sql (see README.md).
+#
+# Scope is intentionally minimal: only the `radcheck` table exists (see
+# deploy/postgres/initdb/02-radius.sh), used solely to hold each user's
+# NT-Password for EAP-MSCHAPv2. There is no radreply / radgroupcheck /
+# radgroupreply / radusergroup / radacct table, so those query slots are set
+# to "" (empty string disables that query in rlm_sql rather than erroring).
+#
+# The DB password is injected at container runtime via $ENV{RADIUS_DB_PASSWORD}
+# (native FreeRADIUS config syntax for reading the process environment). It
+# must never be hardcoded here.
+
+sql {
+    driver  = "rlm_sql_postgresql"
+    dialect = "postgresql"
+
+    server    = "postgres"
+    port      = 5432
+    login     = "freeradius"
+    password  = "$ENV{RADIUS_DB_PASSWORD}"
+    radius_db = "radius"
+
+    pool {
+        start        = 5
+        min          = 4
+        max          = 32
+        spare        = 10
+        uses         = 0
+        lifetime     = 0
+        idle_timeout = 60
+    }
+
+    # Only NT-Password check items are looked up; nothing else exists in
+    # this schema.
+    authorize_check_query = "\
+        SELECT id, username, attribute, value, op \
+        FROM radcheck \
+        WHERE username = '%{SQL-User-Name}' \
+        ORDER BY id"
+
+    # No radreply / group tables in this schema — disable those queries.
+    authorize_reply_query       = ""
+    authorize_group_check_query = ""
+    authorize_group_reply_query = ""
+    group_membership_query      = ""
+
+    # No radacct table — accounting is not written via SQL. Session tracking
+    # for Abuse lookups is done separately in PostgreSQL `pba` DB by
+    # pba-controller (see schema/pba_sessions.sql), not by freeRADIUS.
+    accounting_on_query      = ""
+    accounting_on_query_alt  = ""
+    accounting_off_query     = ""
+    accounting_off_query_alt = ""
+    accounting_update_query      = ""
+    accounting_update_query_alt  = ""
+    accounting_start_query       = ""
+    accounting_start_query_alt   = ""
+    accounting_stop_query        = ""
+    accounting_stop_query_alt    = ""
+
+    read_clients = no
+}

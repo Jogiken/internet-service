@@ -1,0 +1,26 @@
+# deploy/docker/Dockerfile.web
+#
+# php-fpm image for the VPN self-registration portal (web/index.php).
+# web/ is intentionally NOT copied into the image — it is bind-mounted
+# read-only at runtime (see docker-compose.yml) so the PHP source stays
+# owned by the web-owning workstream and can be edited without a rebuild,
+# per the agreed contract ("web/ ディレクトリは COPY せず volume マウント").
+#
+# Build (context MUST be the repository root; only used for reproducible
+# build metadata, no repo files besides this Dockerfile are copied in):
+#   docker build -f deploy/docker/Dockerfile.web -t pba-web .
+
+FROM php:8.3-fpm
+# TODO(ops): pin to digest before production (§9).
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      libpq-dev \
+      $PHPIZE_DEPS \
+ && docker-php-ext-install pgsql pdo_pgsql \
+ && pecl install redis \
+ && docker-php-ext-enable redis \
+ && apt-get purge -y --auto-remove $PHPIZE_DEPS \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /var/www/html

@@ -1,0 +1,22 @@
+# Build artifacts
+pba-manager
+pba-manager-linux
+pba-manager-*
+
+# Local Go tooling
+*.test
+
+# docs/containerization-migration.md §8: never commit real secrets,
+# generated env files, or per-deployment config derived from *.example.
+deploy/docker/.env
+deploy/docker/secrets/
+deploy/docker/config.yaml
+
+# TLS / key material that must never live in the repo, wherever it appears.
+*.pem
+*.key
+*.crt
+
+# OS / editor cruft
+.DS_Store
+*.swp

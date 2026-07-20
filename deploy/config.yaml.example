@@ -1,0 +1,68 @@
+vpn_prefix: "100.64.1.0/24"
+external_interface: "ens3"
+
+# CHANGE_ME: real public IP pool. TEST-NET-3 (RFC 5737) placeholders shown
+# here — never commit the real pool to a file that might be published.
+public_ips:
+  - "203.0.113.1"
+  - "203.0.113.2"
+  # ... one entry per public IP in the NAT pool. With the defaults below,
+  # each IP provides (65535-1024+1)/512 = 126 slots.
+
+# Minimum port block unit. Must be a power of 2.
+# Total slots per IP: (port_end - port_start + 1) / min_slot_size
+port_start: 1024
+port_end: 65535
+min_slot_size: 512
+
+# Adaptive tiers: when free_ratio >= free_ratio_min, assign block_size ports.
+# Evaluated from highest to lowest. Must cover ratio 0.0.
+adaptive_tiers:
+  - free_ratio_min: 0.75
+    block_size: 4096   # 8 slots, ~504 users at this tier
+  - free_ratio_min: 0.50
+    block_size: 2048   # 4 slots
+  - free_ratio_min: 0.25
+    block_size: 1024   # 2 slots
+  - free_ratio_min: 0.00
+    block_size: 512    # 1 slot (minimum)
+
+# password may be left empty here and supplied at runtime via
+# PBA_REDIS_PASSWORD / PBA_REDIS_PASSWORD_FILE.
+redis:
+  addr: "127.0.0.1:6379"
+  password: ""
+  db: 0
+
+# dsn may be left empty here and supplied at runtime via the PBA_PG_DSN
+# environment variable, or PBA_PG_DSN_FILE pointing at a secret file
+# (Docker secret convention). Never commit a real DSN/password.
+postgres:
+  dsn: ""
+
+# nftables.table is a PBA-owned table, never "ip nat": Docker's
+# iptables-nft backend also uses "ip nat", and sharing it causes rule
+# conflicts / accidental flushes across container restarts. See
+# docs/containerization-migration.md §4.
+nftables:
+  table: "ip pba_nat"
+  chain: "pba"
+
+vici:
+  socket_path: "/var/run/charon.vici"
+  reconnect_delay_sec: 3
+
+# pba-controller: the single-replica allocation control-plane HTTP API.
+# Requires PBA_API_TOKEN or PBA_API_TOKEN_FILE to be set at runtime; the
+# same token must be configured on pba-agent below. listen_addr should be
+# published to the host loopback only (see docs/containerization-migration.md §3).
+controller:
+  listen_addr: "0.0.0.0:9102"
+
+# pba-agent: subscribes to VICI events, calls the controller API, and
+# owns nftables regeneration. controller_url should point at the
+# controller's loopback-published port (not the compose service name:
+# the agent runs with network_mode: host and cannot resolve compose DNS).
+agent:
+  controller_url: "http://127.0.0.1:9102"
+  reconcile_interval_sec: 60

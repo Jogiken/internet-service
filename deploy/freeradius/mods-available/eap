@@ -1,0 +1,31 @@
+# deploy/freeradius/mods-available/eap
+#
+# Minimal EAP config for IKEv2 clients that authenticate with plain
+# EAP-MSCHAPv2 over strongSwan's eap-radius plugin (native Windows/macOS/iOS/
+# Android IKEv2 "username/password" profiles). Outer confidentiality is
+# already provided by the IKE_SA (server certificate), so no PEAP/TTLS outer
+# tunnel is configured here — the client goes straight from EAP-Identity into
+# EAP-MSCHAPv2 (type 26).
+#
+# Mounted at /etc/raddb/mods-available/eap. The freeradius/freeradius-server
+# image's stock /etc/raddb/mods-enabled/eap symlink already points at
+# mods-available/eap, so mounting this file alone is enough to enable it
+# (see README.md) — no separate mods-enabled/eap needed.
+#
+# rlm_eap_mschap internally looks up a module instance literally named
+# "mschap" to validate the NT-Password fetched by the sql module in the
+# authorize phase; that module comes from the base image's stock
+# mods-available/mschap + mods-enabled/mschap, which are left untouched.
+
+eap {
+    default_eap_type = mschapv2
+    timer_expire      = 60
+    ignore_unknown_eap_types = no
+    max_sessions = 4096
+
+    mschapv2 {
+        # send_error informs the client of MS-CHAPv2 failure codes instead of
+        # a bare EAP-Failure, giving slightly better client-side diagnostics.
+        send_error = yes
+    }
+}

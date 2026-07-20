@@ -1,0 +1,25 @@
+[Unit]
+Description=PBA Manager for strongSwan CGNAT
+Documentation=https://jogiken.com/internet/pba-manager
+After=network-online.target strongswan.service redis-server.service postgresql.service nftables.service
+Wants=network-online.target
+Requires=strongswan.service redis-server.service postgresql.service nftables.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/pba-manager daemon --config /etc/pba-manager/config.yaml
+Restart=always
+RestartSec=3
+User=root
+
+# root is required for:
+#   - writing nftables rules via "nft -f -"
+#   - accessing /var/run/charon.vici (owned by root by default)
+# Future: use CAP_NET_ADMIN + socket ACL to drop root.
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pba-manager
+
+[Install]
+WantedBy=multi-user.target
