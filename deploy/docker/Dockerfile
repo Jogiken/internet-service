@@ -13,7 +13,7 @@
 # The binary includes both the controller and agent subcommands used by the
 # split production deployment below.
 
-FROM golang:1.26.6-alpine3.24@sha256:3889b425f035be855a72fb4755265311293b6d414521f0a519d819df32222d83 AS builder
+FROM golang:1.26.12-alpine3.24@sha256:331a6c8bb44067c328e5bf9b1dece056b1583432ece8f14fd160166c12fc98ef AS builder
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

@@ -1,7 +1,7 @@
 # Rebuild the latest upstream release with patched Go and x/* dependencies.
 # The upstream v0.20.1 image was built with Go 1.26.4 and dependency versions
 # affected by multiple fixed high-severity vulnerabilities.
-FROM golang:1.26.6-alpine3.24@sha256:3889b425f035be855a72fb4755265311293b6d414521f0a519d819df32222d83 AS builder
+FROM golang:1.26.12-alpine3.24@sha256:331a6c8bb44067c328e5bf9b1dece056b1583432ece8f14fd160166c12fc98ef AS builder
 
 ARG POSTGRES_EXPORTER_VERSION=0.20.1
 ARG POSTGRES_EXPORTER_COMMIT=867fbcac31cd18c143e244190ea9168cca069827
