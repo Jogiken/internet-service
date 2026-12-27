@@ -25,6 +25,7 @@ import (
 	"jogiken.com/internet/pba-manager/internal/nft"
 	"jogiken.com/internet/pba-manager/internal/pglog"
 	"jogiken.com/internet/pba-manager/internal/redisstore"
+	"jogiken.com/internet/pba-manager/internal/schema"
 	"jogiken.com/internet/pba-manager/internal/strongswan"
 )
 
@@ -38,6 +39,7 @@ func main() {
 	root.PersistentFlags().StringVar(&configPath, "config", "/etc/pba-manager/config.yaml", "config file path")
 
 	root.AddCommand(
+		cmdMigrate(),
 		cmdInitRedis(),
 		cmdAllocate(),
 		cmdRelease(),
@@ -163,6 +165,36 @@ func updateViciMetrics(stats []strongswan.SAStats) {
 // all that's required here).
 func requestID(prefix string) string {
 	return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
+}
+
+// ---------- migrate ----------
+
+func cmdMigrate() *cobra.Command {
+	return &cobra.Command{
+		Use:   "migrate",
+		Short: "Apply pending v2 database migrations",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := config.Load(configPath)
+			if err != nil {
+				return err
+			}
+			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
+			defer stop()
+
+			applied, err := schema.Migrate(ctx, cfg.Postgres.DSN)
+			for _, name := range applied {
+				fmt.Fprintf(cmd.OutOrStdout(), "applied %s\n", name)
+			}
+			if err != nil {
+				return fmt.Errorf("migrate: %w", err)
+			}
+			if len(applied) == 0 {
+				fmt.Fprintln(cmd.OutOrStdout(), "already up to date")
+			}
+			return nil
+		},
+	}
 }
 
 // ---------- init-redis ----------

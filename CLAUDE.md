@@ -29,9 +29,18 @@ gofmt -l .
 go mod tidy -diff
 go vet ./...
 go build ./...
-go test -race ./...
+go test -race -count=1 ./...
 go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 ```
+
+DB のテストは本物の PostgreSQL 17 を使い、`PBA_TEST_PG_DSN` がなければ飛ばされる（CI では失敗する）。上の検査の前に次のように起動し、終わったら `docker rm -f pba-test-pg` で消す。名前かポート（55432）がほかと重なるときは変え、自分で起動したものだけを消す。
+
+```bash
+docker run --rm -d --name pba-test-pg -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:55432:5432 postgres:17
+export PBA_TEST_PG_DSN='postgres://postgres@127.0.0.1:55432/postgres?sslmode=disable'
+```
+
+DB を使うテストは、`internal/pgtest` でテストごとに空のデータベースを作る。
 
 シェルスクリプトか PHP を変えたときは、次も動かす。
 
