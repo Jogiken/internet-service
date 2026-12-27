@@ -155,7 +155,8 @@ func qemuCommand(goos, goarch, imagePath, seed, logDir string) ([]string, error)
 	var command []string
 	switch goarch {
 	case "amd64":
-		command = []string{"qemu-system-x86_64", "-machine", "q35"}
+		// 画面は使わないが、VGA がないと GRUB の直後にカーネルが落ちる。
+		command = []string{"qemu-system-x86_64", "-machine", "q35", "-device", "VGA"}
 	case "arm64":
 		command = []string{"qemu-system-aarch64", "-machine", "virt", "-bios", "edk2-aarch64-code.fd"}
 	default:
