@@ -40,8 +40,7 @@ type AllocateRequest struct {
 }
 
 // ReleaseRequest asks the controller to release a lease. Generation must
-// match the lease's current generation for the release to take effect,
-// except that Generation == 0 means "unconditional" (used by reconcile).
+// be positive and match the lease's current generation.
 type ReleaseRequest struct {
 	VpnIP      string `json:"vpn_ip"`
 	Generation int64  `json:"generation"`

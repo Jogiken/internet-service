@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"jogiken.com/internet/pba-manager/internal/api"
 	"jogiken.com/internet/pba-manager/internal/config"
@@ -55,12 +56,18 @@ func (f *fakeStore) ClaimLease(ctx context.Context, vpnIP, username, clientIP st
 	return pending, true, nil
 }
 
-func (f *fakeStore) AbortClaim(ctx context.Context, vpnIP string) error {
-	delete(f.leases, vpnIP)
+func (f *fakeStore) AbortClaim(ctx context.Context, vpnIP string, generation int64) error {
+	if l, ok := f.leases[vpnIP]; ok && l.Generation == generation && l.Status == redisstore.StatusPending {
+		delete(f.leases, vpnIP)
+	}
 	return nil
 }
 
 func (f *fakeStore) FinalizeLease(ctx context.Context, l redisstore.Lease) error {
+	cur, ok := f.leases[l.VpnIP]
+	if !ok || cur.Generation != l.Generation || cur.Status != redisstore.StatusPending {
+		return errors.New("claim superseded")
+	}
 	l.Status = redisstore.StatusActive
 	f.leases[l.VpnIP] = l
 	return nil
@@ -69,7 +76,7 @@ func (f *fakeStore) FinalizeLease(ctx context.Context, l redisstore.Lease) error
 func (f *fakeStore) GetLease(ctx context.Context, vpnIP string) (redisstore.Lease, error) {
 	l, ok := f.leases[vpnIP]
 	if !ok {
-		return redisstore.Lease{}, fmt.Errorf("lease not found for %s", vpnIP)
+		return redisstore.Lease{}, fmt.Errorf("%w for %s", redisstore.ErrLeaseNotFound, vpnIP)
 	}
 	return l, nil
 }
@@ -90,7 +97,9 @@ func (f *fakeStore) ReturnSlots(ctx context.Context, ip string, portStart, portE
 	return nil
 }
 func (f *fakeStore) SetUserVPN(ctx context.Context, username, vpnIP string) error { return nil }
-func (f *fakeStore) DeleteUserVPN(ctx context.Context, username string) error     { return nil }
+func (f *fakeStore) DeleteUserVPN(ctx context.Context, username, vpnIP string) error {
+	return nil
+}
 
 func (f *fakeStore) ListAllLeases(ctx context.Context) ([]redisstore.Lease, error) {
 	var out []redisstore.Lease
@@ -113,16 +122,10 @@ func (f *fakeStore) AllocSlots(ctx context.Context, n int) (string, int, int, er
 }
 
 func (f *fakeStore) ActiveLeaseCount(ctx context.Context) (int, error) {
-	n := 0
-	for _, l := range f.leases {
-		if l.Status == redisstore.StatusActive {
-			n++
-		}
-	}
-	return n, nil
+	return len(f.leases), nil
 }
 
-func (f *fakeStore) InitPools(ctx context.Context) error {
+func (f *fakeStore) InitPools(ctx context.Context, force bool) error {
 	f.initPoolsCalled = true
 	return nil
 }
@@ -160,6 +163,7 @@ func (f *fakePG) ListOpenSessions(ctx context.Context) ([]pglog.OpenSession, err
 
 func testConfig() *config.Config {
 	return &config.Config{
+		VPNPrefix:     "100.64.1.0/24",
 		PublicIPs:     []string{"203.0.113.32"},
 		PortStart:     1024,
 		PortEnd:       65535,
@@ -214,7 +218,7 @@ func TestValidateReleaseRequest(t *testing.T) {
 		wantErr bool
 	}{
 		{"valid conditional", api.ReleaseRequest{VpnIP: "100.64.1.1", Generation: 3, RequestID: "r1"}, false},
-		{"valid unconditional", api.ReleaseRequest{VpnIP: "100.64.1.1", Generation: 0, RequestID: "r1"}, false},
+		{"zero generation", api.ReleaseRequest{VpnIP: "100.64.1.1", Generation: 0, RequestID: "r1"}, true},
 		{"bad vpn ip", api.ReleaseRequest{VpnIP: "nope", RequestID: "r1"}, true},
 		{"missing request id", api.ReleaseRequest{VpnIP: "100.64.1.1"}, true},
 		{"negative generation", api.ReleaseRequest{VpnIP: "100.64.1.1", Generation: -1, RequestID: "r1"}, true},
@@ -303,6 +307,18 @@ func TestAllocate_ExistingActiveLease_DifferentRequestID_ReturnsExisting(t *test
 	}
 }
 
+func TestAllocate_ExistingActiveLease_DifferentUserIsRejected(t *testing.T) {
+	ctl, _, _ := newTestController()
+	ctx := context.Background()
+	if _, err := ctl.Allocate(ctx, api.AllocateRequest{Username: "alice", VpnIP: "100.64.1.1", RequestID: "req-a"}); err != nil {
+		t.Fatalf("first Allocate: %v", err)
+	}
+	_, err := ctl.Allocate(ctx, api.AllocateRequest{Username: "bob", VpnIP: "100.64.1.1", RequestID: "req-b"})
+	if !errors.Is(err, ErrLeaseIdentityMismatch) {
+		t.Fatalf("different user err = %v, want ErrLeaseIdentityMismatch", err)
+	}
+}
+
 func TestAllocate_PendingClaim_ReturnsConflict(t *testing.T) {
 	ctl, fs, _ := newTestController()
 	ctx := context.Background()
@@ -325,6 +341,29 @@ func TestAllocate_InvalidRequest_ReturnsValidationError(t *testing.T) {
 	var verr *ValidationError
 	if !errors.As(err, &verr) {
 		t.Errorf("Allocate with empty username: err = %v, want *ValidationError", err)
+	}
+}
+
+func TestAllocate_RejectsVPNIPOutsideConfiguredPrefix(t *testing.T) {
+	ctl, _, _ := newTestController()
+	_, err := ctl.Allocate(context.Background(), api.AllocateRequest{
+		Username: "alice", VpnIP: "100.64.2.1", RequestID: "outside-prefix",
+	})
+	var verr *ValidationError
+	if !errors.As(err, &verr) {
+		t.Fatalf("Allocate outside prefix error = %v, want *ValidationError", err)
+	}
+}
+
+func TestReconcileRejectsConflictingIdentityForSameVPNIP(t *testing.T) {
+	ctl, _, _ := newTestController()
+	_, err := ctl.Reconcile(context.Background(), []api.SAInfo{
+		{Username: "alice", VpnIP: "100.64.1.10", ClientIP: "203.0.113.1"},
+		{Username: "bob", VpnIP: "100.64.1.10", ClientIP: "203.0.113.2"},
+	})
+	var verr *ValidationError
+	if !errors.As(err, &verr) {
+		t.Fatalf("Reconcile conflict error = %v, want *ValidationError", err)
 	}
 }
 
@@ -369,22 +408,6 @@ func TestRelease_GenerationMatch_Deletes(t *testing.T) {
 	}
 }
 
-func TestRelease_Unconditional_DeletesRegardlessOfGeneration(t *testing.T) {
-	ctl, fs, _ := newTestController()
-	ctx := context.Background()
-
-	fs.leases["100.64.1.1"] = redisstore.Lease{
-		VpnIP: "100.64.1.1", Username: "alice", Generation: 9, Status: redisstore.StatusActive,
-	}
-
-	if err := ctl.Release(ctx, api.ReleaseRequest{VpnIP: "100.64.1.1", Generation: 0, RequestID: "rel-3"}); err != nil {
-		t.Fatalf("Release: %v", err)
-	}
-	if _, ok := fs.leases["100.64.1.1"]; ok {
-		t.Error("unconditional (generation=0) release did not delete the lease")
-	}
-}
-
 func TestRelease_Idempotent_SameRequestIDOnlyClosesOnce(t *testing.T) {
 	ctl, fs, fpg := newTestController()
 	ctx := context.Background()
@@ -407,8 +430,31 @@ func TestRelease_Idempotent_SameRequestIDOnlyClosesOnce(t *testing.T) {
 
 func TestRelease_NoLease_IsNoOp(t *testing.T) {
 	ctl, _, _ := newTestController()
-	if err := ctl.Release(context.Background(), api.ReleaseRequest{VpnIP: "100.64.1.9", Generation: 0, RequestID: "rel-4"}); err != nil {
+	if err := ctl.Release(context.Background(), api.ReleaseRequest{VpnIP: "100.64.1.9", Generation: 1, RequestID: "rel-4"}); err != nil {
 		t.Errorf("Release on nonexistent lease should be a no-op, got error: %v", err)
+	}
+}
+
+func TestReconcile_ReplacesLeaseWhenVPNIPIdentityChanges(t *testing.T) {
+	ctl, fs, fpg := newTestController()
+	fs.gen["100.64.1.10"] = 5
+	fs.leases["100.64.1.10"] = redisstore.Lease{
+		Username: "alice", VpnIP: "100.64.1.10", PublicIP: "203.0.113.32",
+		PortStart: 1024, PortEnd: 1535, PgSessionID: 42, Generation: 5,
+		ConnectedAt: time.Now().UTC(), Status: redisstore.StatusActive,
+	}
+
+	leases, err := ctl.Reconcile(context.Background(), []api.SAInfo{{
+		Username: "bob", VpnIP: "100.64.1.10", ClientIP: "198.51.100.20", IKEUniqueID: "99",
+	}})
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if len(leases) != 1 || leases[0].Username != "bob" || leases[0].Generation != 6 {
+		t.Fatalf("leases = %+v, want replacement owned by bob at generation 6", leases)
+	}
+	if fpg.closed[42] != 1 {
+		t.Fatalf("old PG session close count = %d, want 1", fpg.closed[42])
 	}
 }
 

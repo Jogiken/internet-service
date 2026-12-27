@@ -18,6 +18,24 @@
 set -euo pipefail
 
 : "${ACME_DOMAIN:?ACME_DOMAIN must be set}"
+: "${VPN_PREFIX:?VPN_PREFIX must be set}"
+
+if [ "${#ACME_DOMAIN}" -gt 253 ]; then
+    echo "FATAL: ACME_DOMAIN is too long" >&2
+    exit 1
+fi
+case "$ACME_DOMAIN" in
+    *[!A-Za-z0-9.-]* | .* | *.)
+        echo "FATAL: ACME_DOMAIN has an invalid format" >&2
+        exit 1
+        ;;
+esac
+case "$VPN_PREFIX" in
+    *[!0-9./]* | */*/* | /* | */)
+        echo "FATAL: VPN_PREFIX has an invalid format" >&2
+        exit 1
+        ;;
+esac
 
 RADIUS_SECRET_FILE="${RADIUS_SHARED_SECRET_FILE:-}"
 if [ -z "$RADIUS_SECRET_FILE" ] || [ ! -f "$RADIUS_SECRET_FILE" ]; then
@@ -25,6 +43,16 @@ if [ -z "$RADIUS_SECRET_FILE" ] || [ ! -f "$RADIUS_SECRET_FILE" ]; then
     exit 1
 fi
 RADIUS_SECRET="$(cat "$RADIUS_SECRET_FILE")"
+if [ "${#RADIUS_SECRET}" -lt 16 ] || [ "${#RADIUS_SECRET}" -gt 256 ]; then
+    echo "FATAL: RADIUS shared secret must be 16-256 characters" >&2
+    exit 1
+fi
+case "$RADIUS_SECRET" in
+    *[!A-Za-z0-9._~+/=-]*)
+        echo "FATAL: RADIUS shared secret contains unsafe characters" >&2
+        exit 1
+        ;;
+esac
 
 mkdir -p /run/vici
 mkdir -p /etc/swanctl/x509 /etc/swanctl/x509ca /etc/swanctl/private /etc/swanctl/conf.d
@@ -35,14 +63,10 @@ mkdir -p /etc/swanctl/x509 /etc/swanctl/x509ca /etc/swanctl/private /etc/swanctl
 # pass --uri explicitly, and --uri must come AFTER the subcommand
 # (--load-all/--load-creds) — swanctl's option parser is per-subcommand;
 # `swanctl --uri ... --load-all` yields "unrecognized option: uri" while
-# `swanctl --load-all --uri ...` works. Also: the socket ends up owned
-# `ipsec:ipsec` mode 0660 once charon drops privileges (§ below), and the
-# private key deploy/certbot/deploy-hook.sh writes into this same
-# swanctl-creds volume is mode 0600 owned by whatever UID the certbot
-# container runs as (root) — two different UID spaces across containers, so
-# rather than trying to align them, this script (which stays root) is
-# granted CAP_DAC_OVERRIDE in docker-compose.yml specifically so these
-# swanctl invocations can read/connect regardless of ownership.
+# `swanctl --load-all --uri ...` works. The socket ends up owned
+# `ipsec:ipsec` mode 0660 once charon drops privileges. Both containers use
+# the fixed ipsec GID 4242 as a supplementary group. Certbot's mode-0600 key
+# is root-owned, so this root-run sidecar needs no DAC_OVERRIDE.
 VICI_URI="unix:///run/vici/charon.vici"
 
 # --- render strongswan.conf into a writable tmpfs path -----------------
@@ -51,7 +75,9 @@ sed "s|%RADIUS_SHARED_SECRET%|${RADIUS_SECRET}|" /etc/strongswan.conf > "$RENDER
 export STRONGSWAN_CONF="$RENDERED_CONF"
 
 # --- render swanctl.conf (writable: /etc/swanctl is the swanctl-creds volume) --
-sed "s|__ACME_DOMAIN__|${ACME_DOMAIN}|g" /etc/swanctl/swanctl.conf.tpl > /etc/swanctl/swanctl.conf
+sed -e "s|__ACME_DOMAIN__|${ACME_DOMAIN}|g" \
+    -e "s|__VPN_PREFIX__|${VPN_PREFIX}|g" \
+    /etc/swanctl/swanctl.conf.tpl > /etc/swanctl/swanctl.conf
 
 # --- sidecar: reload creds whenever certbot's deploy-hook writes a new
 #     .reload-marker -----------------------------------------------------
@@ -63,7 +89,8 @@ watch_reload_marker() {
             cur="$(cat "$marker" 2>/dev/null || true)"
             if [ -n "$cur" ] && [ "$cur" != "$last" ]; then
                 echo "entrypoint: .reload-marker changed (${cur}), reloading swanctl creds"
-                if swanctl --load-creds --clear --noprompt --uri "$VICI_URI"; then
+				if swanctl --load-creds --clear --noprompt --uri "$VICI_URI" \
+				   && swanctl --load-conns --noprompt --uri "$VICI_URI"; then
                     last="$cur"
                 else
                     echo "WARNING: swanctl --load-creds failed, will retry" >&2
@@ -87,7 +114,8 @@ watch_reload_marker &
     swanctl --load-all --noprompt --uri "$VICI_URI" || echo "WARNING: initial swanctl --load-all failed (no certs yet?)" >&2
 ) &
 
-# The alpine strongswan package installs the charon daemon binary under
-# /usr/lib/strongswan/ (not on $PATH — only charon-cmd, the CLI test tool,
-# is installed to /usr/sbin). Confirmed by inspecting the built image.
-exec /usr/lib/strongswan/charon
+# The source build installs the daemon below libexecdir's ipsec subdirectory.
+# Charon starts as root for XFRM setup and then drops to the dedicated ipsec
+# user/group configured at build time while retaining only the explicitly
+# granted capabilities.
+exec /usr/lib/strongswan/ipsec/charon

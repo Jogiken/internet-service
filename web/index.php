@@ -6,6 +6,7 @@
 //   WEB_PG_CONNSTR / WEB_PG_CONNSTR_FILE   PostgreSQL 接続文字列 (radius DB)
 //   WEB_REDIS_HOST                          Redis ホスト名
 //   WEB_REDIS_PORT                          Redis ポート
+//   WEB_REDIS_USERNAME                      Redis ACL ユーザー名
 //   WEB_REDIS_PASSWORD / WEB_REDIS_PASSWORD_FILE  Redis AUTH パスワード（任意）
 //   WEB_OPENAM_URL                          OpenAM 認証エンドポイント URL
 //
@@ -51,10 +52,45 @@ function required_config(string $name): string {
 define('PG_CONNSTR', required_config('WEB_PG_CONNSTR'));
 define('REDIS_HOST', required_config('WEB_REDIS_HOST'));
 define('REDIS_PORT', (int)required_config('WEB_REDIS_PORT'));
+define('REDIS_USERNAME', required_config('WEB_REDIS_USERNAME'));
 define('REDIS_PASSWORD', env_or_file('WEB_REDIS_PASSWORD')); // 任意。未設定なら AUTH しない
 define('OPENAM_URL', required_config('WEB_OPENAM_URL'));
 define('RATE_MAX',      5);
+define('RATE_IP_MAX',  30);
 define('RATE_WINDOW',   300); // 5 分
+
+$openam_parts = parse_url(OPENAM_URL);
+$openam_query = [];
+if (is_array($openam_parts) && isset($openam_parts['query'])) {
+	parse_str($openam_parts['query'], $openam_query);
+}
+if (!is_array($openam_parts)
+	|| ($openam_parts['scheme'] ?? '') !== 'https'
+	|| empty($openam_parts['host'])
+	|| isset($openam_parts['user'])
+	|| isset($openam_parts['pass'])
+	|| isset($openam_parts['fragment'])
+	|| array_key_exists('noSession', $openam_query)) {
+	http_response_code(500);
+	header('Content-Type: text/plain; charset=UTF-8');
+	error_log('[vpn-register] WEB_OPENAM_URL must be HTTPS without userinfo, fragment, or noSession parameter');
+	echo "サーバの設定が完了していません。管理者に連絡してください。\n";
+	exit(1);
+}
+if (REDIS_PORT < 1 || REDIS_PORT > 65535) {
+	http_response_code(500);
+	header('Content-Type: text/plain; charset=UTF-8');
+	error_log('[vpn-register] WEB_REDIS_PORT is outside 1-65535');
+	echo "サーバの設定が完了していません。管理者に連絡してください。\n";
+	exit(1);
+}
+
+header('X-Content-Type-Options: nosniff');
+header('X-Frame-Options: DENY');
+header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+header('Referrer-Policy: no-referrer');
+header('Permissions-Policy: camera=(), microphone=(), geolocation=()');
+header('Cache-Control: no-store, max-age=0');
 
 // ─── セッション Cookie（Secure/HttpOnly/SameSite） ────────────────────────
 // nginx が TLS 終端するため、Secure Cookie は常時有効化する。
@@ -81,76 +117,110 @@ function client_ip(): string {
 // ─── Redis ────────────────────────────────────────────────────────────────
 function redis_connect(): Redis {
     $r = new Redis();
-    $r->connect(REDIS_HOST, REDIS_PORT);
+	if (!$r->connect(REDIS_HOST, REDIS_PORT, 3.0)) {
+		throw new RuntimeException('Redis 接続失敗');
+	}
+	$r->setOption(Redis::OPT_READ_TIMEOUT, 3.0);
     $password = REDIS_PASSWORD;
     if ($password !== null && $password !== '') {
-        if (!$r->auth($password)) {
+		if (!$r->auth([REDIS_USERNAME, $password])) {
             throw new RuntimeException('Redis 認証失敗');
         }
     }
     return $r;
 }
 
-/** ロック中かどうか確認。ロック中なら残り秒数を返す (0 = ロックなし) */
-function check_lock(Redis $r, string $ip, string $username): int {
-    $ttl = max(
-        $r->ttl("vpn:locked:ip:{$ip}"),
-        $r->ttl("vpn:locked:user:{$username}")
-    );
-    return $ttl > 0 ? $ttl : 0;
+function rate_key(string $ip, string $username): string {
+	return hash('sha256', $ip . "\0" . $username);
 }
 
-// INCR + (初回のみ) EXPIRE + しきい値到達時の SET ロックを原子的に行う Lua スクリプト。
+function pair_scope(string $ip, string $username): string {
+	return 'pair:' . rate_key($ip, $username);
+}
+
+function ip_scope(string $ip): string {
+	return 'ip:' . hash('sha256', $ip);
+}
+
+// OpenAM に問い合わせる前に試行枠を原子的に予約する。失敗後の加算では
+// 並列リクエストが全て認証先まで到達できるため、必ず事前に加算する。
 // KEYS[1] = fail カウンタキー, KEYS[2] = ロックキー
 // ARGV[1] = RATE_WINDOW (秒), ARGV[2] = RATE_MAX
-// 戻り値: インクリメント後のカウント
-const RECORD_FAILURE_LUA = <<<'LUA'
+// 戻り値: {許可(1/0), カウントまたはロック残り秒数}
+const RESERVE_ATTEMPT_LUA = <<<'LUA'
+local ttl = redis.call('TTL', KEYS[2])
+if ttl > 0 then
+    return {0, ttl}
+end
 local count = redis.call('INCR', KEYS[1])
 if count == 1 then
     redis.call('EXPIRE', KEYS[1], ARGV[1])
 end
-if count >= tonumber(ARGV[2]) then
+if count > tonumber(ARGV[2]) then
     redis.call('SET', KEYS[2], 1, 'EX', ARGV[1])
+    return {0, tonumber(ARGV[1])}
 end
-return count
+return {1, count}
 LUA;
 
-/** 失敗を記録し、現在の失敗回数を返す（IP・ユーザーそれぞれ Lua で原子的に処理） */
-function record_failure(Redis $r, string $ip, string $username): int {
-    $ip_count = $r->eval(
-        RECORD_FAILURE_LUA,
-        ["vpn:fail:ip:{$ip}", "vpn:locked:ip:{$ip}", (string)RATE_WINDOW, (string)RATE_MAX],
-        2
-    );
-    $user_count = $r->eval(
-        RECORD_FAILURE_LUA,
-        ["vpn:fail:user:{$username}", "vpn:locked:user:{$username}", (string)RATE_WINDOW, (string)RATE_MAX],
-        2
-    );
-
-    return max((int)$ip_count, (int)$user_count);
+/** @return array{0: bool, 1: int} 許可可否と試行番号/残り秒数 */
+function reserve_scope(Redis $r, string $scope, int $maximum): array {
+	$result = $r->eval(
+		RESERVE_ATTEMPT_LUA,
+		["vpn:fail:{$scope}", "vpn:locked:{$scope}", (string)RATE_WINDOW, (string)$maximum],
+		2
+	);
+	if (!is_array($result) || count($result) !== 2) {
+		throw new RuntimeException('Redis レート制限応答が不正です');
+	}
+	return [(int)$result[0] === 1, (int)$result[1]];
 }
 
-/** 成功時にカウンタとロックをリセット */
-function clear_failure(Redis $r, string $ip, string $username): void {
-    $r->del(
-        "vpn:fail:ip:{$ip}",
-        "vpn:locked:ip:{$ip}",
-        "vpn:fail:user:{$username}",
-        "vpn:locked:user:{$username}"
-    );
+const CANCEL_ATTEMPT_LUA = <<<'LUA'
+local count = tonumber(redis.call('GET', KEYS[1]) or '0')
+if count <= 1 then
+    redis.call('DEL', KEYS[1])
+    return 0
+end
+return redis.call('DECR', KEYS[1])
+LUA;
+
+/** 予約した試行を、失敗扱いにせず取り消す。 */
+function cancel_scope(Redis $r, string $scope): void {
+	$r->eval(CANCEL_ATTEMPT_LUA, ["vpn:fail:{$scope}"], 1);
+}
+
+function lock_scope_after_failure(Redis $r, string $scope, int $count, int $maximum): void {
+	if ($count >= $maximum) {
+		$r->setex("vpn:locked:{$scope}", RATE_WINDOW, '1');
+	}
+}
+
+/** 成功時に同一 IP・ユーザー組のカウンタとロックをリセット */
+function clear_scope(Redis $r, string $scope): void {
+	$r->del(
+		"vpn:fail:{$scope}",
+		"vpn:locked:{$scope}"
+	);
 }
 
 // ─── OpenAM 認証 ──────────────────────────────────────────────────────────
 // 認証結果を 3 状態で返す: 'ok' | 'denied'（HTTP 401 = 認証失敗）| 'unavailable'（timeout/DNS/TLS/5xx 等）
 function authenticate_openam(string $username, string $password): string {
-    $ch = curl_init(OPENAM_URL);
+	$separator = str_contains(OPENAM_URL, '?') ? '&' : '?';
+	// noSession=true は資格情報の検証だけを行い、不要な SSO セッションを
+	// 発行・放置しないための PingAM/OpenAM 公式オプション。
+    $ch = curl_init(OPENAM_URL . $separator . 'noSession=true');
     curl_setopt_array($ch, [
         CURLOPT_POST           => true,
-        CURLOPT_POSTFIELDS     => '{}',
+		CURLOPT_POSTFIELDS     => '',
         CURLOPT_RETURNTRANSFER => true,
+		CURLOPT_CONNECTTIMEOUT => 5,
         CURLOPT_TIMEOUT        => 10,
         CURLOPT_SSL_VERIFYPEER => true,
+		CURLOPT_SSL_VERIFYHOST => 2,
+		CURLOPT_SSLVERSION     => CURL_SSLVERSION_TLSv1_2,
+		CURLOPT_PROTOCOLS      => CURLPROTO_HTTPS,
         CURLOPT_HTTPHEADER     => [
             'Content-Type: application/json',
             'Accept-API-Version: resource=2.0, protocol=1.0',
@@ -158,7 +228,7 @@ function authenticate_openam(string $username, string $password): string {
             'X-OpenAM-Password: ' . $password,
         ],
     ]);
-    curl_exec($ch);
+	$body = curl_exec($ch);
     $errno = curl_errno($ch);
     $code  = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
     curl_close($ch);
@@ -167,8 +237,16 @@ function authenticate_openam(string $username, string $password): string {
         // curl レベルのエラー（DNS 解決失敗、接続 timeout、TLS 検証失敗等）
         return 'unavailable';
     }
-    if ($code === 200) {
-        return 'ok';
+	if ($code === 200 && is_string($body)) {
+		$data = json_decode($body, true);
+		if (is_array($data)
+			&& !isset($data['authId'])
+			&& isset($data['message'])
+			&& is_string($data['message'])
+			&& hash_equals('Authentication Successful', $data['message'])) {
+			return 'ok';
+		}
+		return 'unavailable';
     }
     if ($code === 401) {
         return 'denied';
@@ -180,17 +258,6 @@ function authenticate_openam(string $username, string $password): string {
 // ─── RADIUS / PostgreSQL ───────────────────────────────────────────────────
 function nt_hash(string $password): string {
     return strtoupper(hash('md4', mb_convert_encoding($password, 'UTF-16LE', 'UTF-8')));
-}
-
-function user_exists(string $username): bool {
-    $db = pg_connect(PG_CONNSTR);
-    if (!$db) {
-        throw new RuntimeException('DB 接続失敗');
-    }
-    $res = pg_query_params($db, "SELECT 1 FROM radcheck WHERE username = $1 AND attribute = 'NT-Password' LIMIT 1", [$username]);
-    $exists = pg_num_rows($res) > 0;
-    pg_close($db);
-    return $exists;
 }
 
 /**
@@ -205,8 +272,7 @@ function upsert_radius_user(string $username, string $nt_password): void {
     }
     $res = pg_query_params(
         $db,
-        "INSERT INTO radcheck (username, attribute, op, value) VALUES ($1, 'NT-Password', ':=', $2)
-         ON CONFLICT (username, attribute) DO UPDATE SET op = EXCLUDED.op, value = EXCLUDED.value",
+		"SELECT public.set_radius_password($1, $2)",
         [$username, $nt_password]
     );
     if ($res === false) {
@@ -237,50 +303,65 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $vpn_pass2   = $_POST['vpn_password_confirm'] ?? '';
 
         // 入力バリデーション
-        if ($openam_user === '' || $openam_pass === '' || $vpn_pass === '') {
-            $error = 'すべての項目を入力してください。';
+		if ($openam_user === '' || $openam_pass === '' || $vpn_pass === '') {
+			$error = 'すべての項目を入力してください。';
+		} elseif (!mb_check_encoding($openam_user, 'UTF-8')
+			|| !mb_check_encoding($openam_pass, 'UTF-8')
+			|| !mb_check_encoding($vpn_pass, 'UTF-8')) {
+			$error = '入力文字列の形式が正しくありません。';
+		} elseif (strlen($openam_user) > 64 || preg_match('/[\x00-\x1F\x7F]/', $openam_user)) {
+			$error = 'ユーザ名の形式が正しくありません。';
+		} elseif (strlen($openam_pass) > 256 || preg_match('/[\x00\r\n]/', $openam_pass)) {
+			$error = '学務システムのパスワード形式が正しくありません。';
         } elseif ($vpn_pass !== $vpn_pass2) {
             $error = '接続用パスワードと確認用パスワードが一致しません。';
-        } elseif (strlen($vpn_pass) < 8) {
-            $error = '接続用パスワードは 8 文字以上で設定してください。';
+		} elseif (mb_strlen($vpn_pass, 'UTF-8') < 12 || mb_strlen($vpn_pass, 'UTF-8') > 128) {
+			$error = '接続用パスワードは 12〜128 文字で設定してください。';
         } else {
             $ip = client_ip();
             try {
                 $redis = redis_connect();
+				$pair_scope = pair_scope($ip, $openam_user);
+				$ip_scope = ip_scope($ip);
 
-                // レートリミット確認
-                $lock_ttl = check_lock($redis, $ip, $openam_user);
-                if ($lock_ttl > 0) {
-                    $min = ceil($lock_ttl / 60);
+                // OpenAM 呼び出し前に枠を予約し、並列試行も上限に含める。
+				[$allowed, $attempt] = reserve_scope($redis, $pair_scope, RATE_MAX);
+                if (!$allowed) {
+					$min = ceil($attempt / 60);
                     $error = "認証試行が規定回数を超えました。約 {$min} 分後に再試行してください。";
                 } else {
+					[$ip_allowed, $ip_attempt] = reserve_scope($redis, $ip_scope, RATE_IP_MAX);
+					if (!$ip_allowed) {
+						cancel_scope($redis, $pair_scope);
+						$min = ceil($ip_attempt / 60);
+						$error = "この送信元からの認証試行が規定回数を超えました。約 {$min} 分後に再試行してください。";
+					} else {
                     // OpenAM 認証
                     $auth_result = authenticate_openam($openam_user, $openam_pass);
                     if ($auth_result === 'ok') {
-                        clear_failure($redis, $ip, $openam_user);
+						clear_scope($redis, $pair_scope);
+						cancel_scope($redis, $ip_scope);
 
-                        $is_new = !user_exists($openam_user);
                         upsert_radius_user($openam_user, nt_hash($vpn_pass));
-
-                        if ($is_new) {
-                            $success = "接続ユーザ「{$openam_user}」を登録しました。";
-                        } else {
-                            $success = "「{$openam_user}」の接続用パスワードを変更しました。";
-                        }
+						$success = "「{$openam_user}」の接続用パスワードを登録・更新しました。";
                     } elseif ($auth_result === 'unavailable') {
                         // 認証サービス障害は失敗カウントに入れない
+						cancel_scope($redis, $pair_scope);
+						cancel_scope($redis, $ip_scope);
                         $error = '認証サービスに接続できません。しばらくしてから再度お試しください。';
-                        error_log("[vpn-register] OpenAM unavailable for user={$openam_user}");
+						error_log('[vpn-register] OpenAM unavailable for pair_id=' . substr(rate_key($ip, $openam_user), 0, 16));
                     } else {
                         // 'denied'
-                        $count = record_failure($redis, $ip, $openam_user);
-                        $remain = RATE_MAX - $count;
+						lock_scope_after_failure($redis, $pair_scope, $attempt, RATE_MAX);
+						lock_scope_after_failure($redis, $ip_scope, $ip_attempt, RATE_IP_MAX);
+						$remain = RATE_MAX - $attempt;
                         if ($remain <= 0) {
                             $error = '認証に失敗し、アカウントが一時ロックされました（5 分間）。';
                         } else {
                             $error = "学務システムのユーザ名またはパスワードが正しくありません。あと {$remain} 回失敗するとロックされます。";
                         }
                     }
+					}
                 }
             } catch (RuntimeException $e) {
                 $error = 'サーバエラーが発生しました。管理者に連絡してください。';
@@ -384,20 +465,20 @@ button:hover { background: #3451d1; }
         <label for="openam_username">メイネット ID （学籍番号）</label>
         <input type="text" id="openam_username" name="openam_username"
                value="<?= h($_POST['openam_username'] ?? '') ?>"
-               autocomplete="username" required>
+               autocomplete="username" maxlength="64" required>
 
         <label for="openam_password">パスワード</label>
         <input type="password" id="openam_password" name="openam_password"
-               autocomplete="current-password" required>
+               autocomplete="current-password" maxlength="256" required>
 
         <div class="section-title">接続用パスワード設定</div>
-        <label for="vpn_password">接続用パスワード（8文字以上）</label>
+        <label for="vpn_password">接続用パスワード（12文字以上）</label>
         <input type="password" id="vpn_password" name="vpn_password"
-               autocomplete="new-password" required>
+               autocomplete="new-password" minlength="12" maxlength="128" required>
 
         <label for="vpn_password_confirm">接続用パスワード（確認）</label>
         <input type="password" id="vpn_password_confirm" name="vpn_password_confirm"
-               autocomplete="new-password" required>
+               autocomplete="new-password" minlength="12" maxlength="128" required>
 
         <button type="submit">登録 / パスワード変更</button>
     </form>

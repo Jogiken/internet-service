@@ -31,11 +31,19 @@
 set -eu
 
 : "${PBA_DB_PASSWORD:?PBA_DB_PASSWORD must be set}"
+: "${GRAFANA_DB_PASSWORD:?GRAFANA_DB_PASSWORD must be set}"
+: "${MONITORING_DB_PASSWORD:?MONITORING_DB_PASSWORD must be set}"
 
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres <<-'EOSQL'
 	\getenv pba_password PBA_DB_PASSWORD
+	\getenv grafana_password GRAFANA_DB_PASSWORD
+	\getenv monitoring_password MONITORING_DB_PASSWORD
 	CREATE ROLE pba LOGIN PASSWORD :'pba_password';
+	CREATE ROLE grafana LOGIN PASSWORD :'grafana_password';
+	CREATE ROLE monitoring LOGIN PASSWORD :'monitoring_password';
+	GRANT pg_monitor TO monitoring;
 	CREATE DATABASE pba OWNER pba;
+	GRANT CONNECT ON DATABASE pba TO grafana, monitoring;
 EOSQL
 
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname pba \
@@ -48,4 +56,6 @@ psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname pba \
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname pba <<-'EOSQL'
 	ALTER TABLE pba_sessions OWNER TO pba;
 	GRANT USAGE, SELECT ON SEQUENCE pba_sessions_id_seq TO pba;
+	GRANT USAGE ON SCHEMA public TO grafana;
+	GRANT SELECT ON pba_sessions TO grafana;
 EOSQL

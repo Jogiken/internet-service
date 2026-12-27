@@ -24,10 +24,10 @@ datasources:
     access: proxy
     url: postgres:5432
     database: pba
-    user: pba
+    user: grafana
     secureJsonData:
       password: "${GF_DATASOURCE_PG_PASSWORD}"
     jsonData:
       sslmode: disable
-      postgresVersion: 1400
+      postgresVersion: 1600
       timescaledb: false

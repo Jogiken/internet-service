@@ -11,8 +11,9 @@
 #   - role `freeradius` (LOGIN, password from $RADIUS_DB_PASSWORD): SELECT
 #     only on radcheck. Used by the freeradius container's rlm_sql module
 #     (see deploy/freeradius/mods-available/sql).
-#   - role `web`        (LOGIN, password from $WEB_DB_PASSWORD): SELECT,
-#     INSERT, UPDATE, DELETE on radcheck. Used by web/index.php's
+#   - role `web`        (LOGIN, password from $WEB_DB_PASSWORD): EXECUTE only
+#     on a SECURITY DEFINER upsert function; it cannot read NT hashes. Used by
+#     web/index.php's
 #     WEB_PG_CONNSTR (that connection string's embedded username/password
 #     must be `web` / $WEB_DB_PASSWORD for the two to match).
 #   - database `radius`
@@ -61,9 +62,23 @@ psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname radius <<-'EOSQL'
 
 	CREATE INDEX IF NOT EXISTS radcheck_username ON radcheck (username);
 
+	CREATE OR REPLACE FUNCTION public.set_radius_password(p_username VARCHAR, p_value VARCHAR)
+	RETURNS void
+	LANGUAGE sql
+	SECURITY DEFINER
+	SET search_path = pg_catalog, public
+	AS $function$
+		INSERT INTO public.radcheck (username, attribute, op, value)
+		VALUES (p_username, 'NT-Password', ':=', p_value)
+		ON CONFLICT (username, attribute)
+		DO UPDATE SET op = EXCLUDED.op, value = EXCLUDED.value;
+	$function$;
+
 	GRANT USAGE ON SCHEMA public TO freeradius, web;
 
 	GRANT SELECT ON radcheck TO freeradius;
-	GRANT SELECT, INSERT, UPDATE, DELETE ON radcheck TO web;
-	GRANT USAGE, SELECT ON SEQUENCE radcheck_id_seq TO web;
+	REVOKE ALL ON radcheck FROM web;
+	REVOKE ALL ON SEQUENCE radcheck_id_seq FROM web;
+	REVOKE ALL ON FUNCTION public.set_radius_password(VARCHAR, VARCHAR) FROM PUBLIC;
+	GRANT EXECUTE ON FUNCTION public.set_radius_password(VARCHAR, VARCHAR) TO web;
 EOSQL

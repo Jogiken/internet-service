@@ -4,7 +4,9 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -16,18 +18,19 @@ import (
 
 // maxBodyBytes bounds request bodies accepted by the controller API (§8:
 // "body 上限（例 64KiB）").
-const maxBodyBytes = 64 * 1024
+const maxBodyBytes = 4 * 1024 * 1024
 
 // NewServer builds an *http.Server for the controller API with the
 // read/write/idle timeouts required by §8.
 func NewServer(addr string, handler http.Handler) *http.Server {
 	return &http.Server{
-		Addr:           addr,
-		Handler:        handler,
-		ReadTimeout:    10 * time.Second,
-		WriteTimeout:   15 * time.Second,
-		IdleTimeout:    60 * time.Second,
-		MaxHeaderBytes: 1 << 16,
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 16,
 	}
 }
 
@@ -129,9 +132,12 @@ func requireJSONPost(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	ct := r.Header.Get("Content-Type")
-	if ct != "" && !strings.HasPrefix(ct, "application/json") {
-		writeError(w, http.StatusUnsupportedMediaType, "content-type must be application/json")
-		return false
+	if ct != "" {
+		mediaType, _, err := mime.ParseMediaType(ct)
+		if err != nil || mediaType != "application/json" {
+			writeError(w, http.StatusUnsupportedMediaType, "content-type must be application/json")
+			return false
+		}
 	}
 	return true
 }
@@ -142,6 +148,10 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, out interface{}) boo
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(out); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "request body must contain exactly one JSON value")
 		return false
 	}
 	return true
@@ -164,7 +174,7 @@ func writeControllerError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.As(err, &verr):
 		writeError(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, ErrAllocationInProgress):
+	case errors.Is(err, ErrAllocationInProgress), errors.Is(err, ErrLeaseIdentityMismatch):
 		writeError(w, http.StatusConflict, err.Error())
 	default:
 		log.Printf("ERROR: controller: %v", err)

@@ -2,6 +2,9 @@ package config
 
 import (
 	"fmt"
+	"math"
+	"net"
+	"net/url"
 	"os"
 	"strings"
 
@@ -32,6 +35,7 @@ type Tier struct {
 
 type RedisConfig struct {
 	Addr     string `yaml:"addr"`
+	Username string `yaml:"username"`
 	Password string `yaml:"password"`
 	DB       int    `yaml:"db"`
 }
@@ -115,6 +119,9 @@ func (c *Config) applyDefaults() {
 	if c.Redis.Addr == "" {
 		c.Redis.Addr = "127.0.0.1:6379"
 	}
+	if c.Redis.Username == "" {
+		c.Redis.Username = "pba"
+	}
 	if c.Controller.ListenAddr == "" {
 		c.Controller.ListenAddr = "0.0.0.0:9102"
 	}
@@ -182,17 +189,103 @@ func ResolveSecret(direct, envVar, envFileVar string) (string, error) {
 }
 
 func (c *Config) validate() error {
+	ip, network, err := net.ParseCIDR(c.VPNPrefix)
+	if err != nil || ip.To4() == nil || !ip.Equal(network.IP) {
+		return fmt.Errorf("vpn_prefix %q must be a canonical IPv4 CIDR", c.VPNPrefix)
+	}
+	if !validInterfaceName(c.ExternalInterface) {
+		return fmt.Errorf("external_interface %q is invalid", c.ExternalInterface)
+	}
+	tableParts := strings.Fields(c.Nftables.Table)
+	if len(tableParts) != 2 || tableParts[0] != "ip" || !validNftIdentifier(tableParts[1]) || !validNftIdentifier(c.Nftables.Chain) {
+		return fmt.Errorf("nftables table/chain is invalid")
+	}
 	if len(c.PublicIPs) == 0 {
 		return fmt.Errorf("public_ips must not be empty")
 	}
-	if c.Postgres.DSN == "" {
-		return fmt.Errorf("postgres.dsn must not be empty (set it directly, or via PBA_PG_DSN / PBA_PG_DSN_FILE)")
-	}
-	if c.PortStart >= c.PortEnd {
-		return fmt.Errorf("port_start (%d) must be less than port_end (%d)", c.PortStart, c.PortEnd)
+	if c.PortStart < 1 || c.PortEnd > 65535 || c.PortStart >= c.PortEnd {
+		return fmt.Errorf("port range %d-%d must be within 1-65535 and non-empty", c.PortStart, c.PortEnd)
 	}
 	if c.MinSlotSize <= 0 || (c.MinSlotSize&(c.MinSlotSize-1)) != 0 {
 		return fmt.Errorf("min_slot_size must be a positive power of 2, got %d", c.MinSlotSize)
 	}
+	portCount := c.PortEnd - c.PortStart + 1
+	if portCount < c.MinSlotSize || portCount%c.MinSlotSize != 0 {
+		return fmt.Errorf("port range size %d must be a positive multiple of min_slot_size %d", portCount, c.MinSlotSize)
+	}
+	seenPublicIPs := make(map[string]bool, len(c.PublicIPs))
+	for _, publicIP := range c.PublicIPs {
+		ip := net.ParseIP(publicIP)
+		if ip == nil || ip.To4() == nil || ip.String() != publicIP || !ip.IsGlobalUnicast() {
+			return fmt.Errorf("public_ip %q must be a canonical unicast IPv4 address", publicIP)
+		}
+		canonical := ip.String()
+		if seenPublicIPs[canonical] {
+			return fmt.Errorf("public_ip %q is duplicated", publicIP)
+		}
+		seenPublicIPs[canonical] = true
+	}
+	coversZero := false
+	for i, tier := range c.AdaptiveTiers {
+		if math.IsNaN(tier.FreeRatioMin) || math.IsInf(tier.FreeRatioMin, 0) || tier.FreeRatioMin < 0 || tier.FreeRatioMin > 1 {
+			return fmt.Errorf("adaptive_tiers[%d].free_ratio_min must be between 0 and 1", i)
+		}
+		if tier.BlockSize < c.MinSlotSize || tier.BlockSize > portCount || tier.BlockSize%c.MinSlotSize != 0 {
+			return fmt.Errorf("adaptive_tiers[%d].block_size must be a multiple of min_slot_size within the port range", i)
+		}
+		coversZero = coversZero || tier.FreeRatioMin == 0
+	}
+	if !coversZero {
+		return fmt.Errorf("adaptive_tiers must include a free_ratio_min of 0")
+	}
+	if _, _, err := net.SplitHostPort(c.Redis.Addr); err != nil {
+		return fmt.Errorf("redis.addr %q must be host:port: %w", c.Redis.Addr, err)
+	}
+	if c.Redis.DB < 0 {
+		return fmt.Errorf("redis.db must be >= 0")
+	}
+	if c.Redis.Username == "" || strings.IndexFunc(c.Redis.Username, func(r rune) bool { return r <= 0x20 || r == 0x7f }) >= 0 {
+		return fmt.Errorf("redis.username is invalid")
+	}
+	if _, _, err := net.SplitHostPort(c.Metrics.ListenAddr); err != nil {
+		return fmt.Errorf("metrics.listen_addr %q must be host:port: %w", c.Metrics.ListenAddr, err)
+	}
+	if _, _, err := net.SplitHostPort(c.Controller.ListenAddr); err != nil {
+		return fmt.Errorf("controller.listen_addr %q must be host:port: %w", c.Controller.ListenAddr, err)
+	}
+	controllerURL, err := url.Parse(c.Agent.ControllerURL)
+	if err != nil || (controllerURL.Scheme != "http" && controllerURL.Scheme != "https") || controllerURL.Host == "" ||
+		controllerURL.User != nil || (controllerURL.Path != "" && controllerURL.Path != "/") || controllerURL.RawQuery != "" || controllerURL.Fragment != "" {
+		return fmt.Errorf("agent.controller_url %q must be an http(s) URL without userinfo", c.Agent.ControllerURL)
+	}
+	if c.Agent.ReconcileIntervalSec <= 0 || c.VICI.ReconnectDelay <= 0 {
+		return fmt.Errorf("reconcile and reconnect intervals must be positive")
+	}
 	return nil
+}
+
+func validNftIdentifier(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || (i > 0 && r >= '0' && r <= '9') || (i > 0 && (r == '.' || r == '-')) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validInterfaceName(name string) bool {
+	if name == "" || len(name) > 15 {
+		return false
+	}
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || strings.ContainsRune("_.:-", r) {
+			continue
+		}
+		return false
+	}
+	return true
 }

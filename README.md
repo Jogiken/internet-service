@@ -50,7 +50,8 @@ cd deploy/docker
 cp .env.example .env            # ACME_DOMAIN 等を編集
 make secrets-init               # 各種パスワード・トークンをランダム生成
 make config-init                # config.yaml.example → config.yaml（public_ips 等を編集）
-make init-cert                  # 初回のみ: HTTP-only nginx → Let's Encrypt staging 発行
+make init-cert                  # 初回検証: Let's Encrypt staging 発行（ポータルは HTTP で非公開）
+make init-cert CERTBOT_STAGING=0 # 検証後: 信頼済み本番証明書を発行
 make up
 ```
 

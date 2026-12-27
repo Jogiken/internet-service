@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"jogiken.com/internet/pba-manager/internal/config"
 )
 
 // These tests cover only the pure, Redis-independent parts of the claim /
@@ -30,19 +32,51 @@ func TestClaimLuaScript_AtomicExistsCheckBeforeClaim(t *testing.T) {
 	}
 }
 
+func TestValidatePoolRangeRejectsUnconfiguredOrMisalignedRange(t *testing.T) {
+	s := &Store{cfg: &config.Config{
+		PublicIPs: []string{"203.0.113.1"}, PortStart: 1024, PortEnd: 65535, MinSlotSize: 512,
+	}}
+	if err := s.validatePoolRange("203.0.113.1", 1024, 1535); err != nil {
+		t.Fatalf("valid range rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		ip         string
+		start, end int
+	}{
+		{"203.0.113.2", 1024, 1535},
+		{"203.0.113.1", 1025, 1536},
+		{"203.0.113.1", 1024, 1534},
+		{"203.0.113.1", 512, 1023},
+	} {
+		if err := s.validatePoolRange(tc.ip, tc.start, tc.end); err == nil {
+			t.Errorf("validatePoolRange(%q, %d, %d) succeeded, want error", tc.ip, tc.start, tc.end)
+		}
+	}
+}
+
 func TestReleaseLuaScript_ConditionalOnGeneration(t *testing.T) {
 	script := ReleaseLuaScript
 	if !strings.Contains(script, "HGET") || !strings.Contains(script, "generation") {
 		t.Errorf("release script must compare the stored generation field, got:\n%s", script)
 	}
-	if !strings.Contains(script, "ARGV[1] ~= '0'") {
-		t.Errorf("release script must treat generation 0 as unconditional (reconcile), got:\n%s", script)
+	if strings.Contains(script, "ARGV[1] ~= '0'") {
+		t.Errorf("release script must never provide an unconditional generation-0 bypass, got:\n%s", script)
 	}
 	if !strings.Contains(script, "DEL") {
 		t.Errorf("release script must delete the lease on match, got:\n%s", script)
 	}
 	if !strings.Contains(script, "-1") {
 		t.Errorf("release script must signal a generation mismatch distinctly, got:\n%s", script)
+	}
+}
+
+func TestFinalizeAndAbortScriptsRequirePendingGeneration(t *testing.T) {
+	for name, script := range map[string]string{"finalize": FinalizeLuaScript, "abort": AbortClaimLuaScript} {
+		t.Run(name, func(t *testing.T) {
+			if !strings.Contains(script, "generation") || !strings.Contains(script, "pending") {
+				t.Fatalf("%s script must verify generation and pending status:\n%s", name, script)
+			}
+		})
 	}
 }
 
@@ -116,6 +150,7 @@ func TestParseLease_MissingStatusDefaultsActive(t *testing.T) {
 		"port_start":    "2048",
 		"port_end":      "2559",
 		"pg_session_id": "7",
+		"generation":    "1",
 		"connected_at":  time.Now().UTC().Format(time.RFC3339),
 	}
 	l, err := parseLease(m)

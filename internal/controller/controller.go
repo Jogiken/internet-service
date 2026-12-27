@@ -21,6 +21,7 @@ import (
 	"net"
 	"strings"
 	"time"
+	"unicode"
 
 	"jogiken.com/internet/pba-manager/internal/allocator"
 	"jogiken.com/internet/pba-manager/internal/api"
@@ -34,6 +35,10 @@ import (
 // same VPN IP is still mid-flight (claimed but not yet finalized). Callers
 // should treat this as retryable (HTTP 409 at the API layer).
 var ErrAllocationInProgress = errors.New("allocation already in progress for this vpn_ip")
+
+// ErrLeaseIdentityMismatch prevents a recycled VPN IP from inheriting a
+// previous user's port block and audit identity.
+var ErrLeaseIdentityMismatch = errors.New("vpn_ip is already leased to a different user")
 
 // ValidationError wraps an input validation failure. The HTTP layer maps it
 // to 400 Bad Request.
@@ -50,18 +55,18 @@ func invalid(format string, a ...interface{}) error {
 // It exists so tests can substitute a fake without a real Redis server.
 type redisStore interface {
 	ClaimLease(ctx context.Context, vpnIP, username, clientIP string) (redisstore.Lease, bool, error)
-	AbortClaim(ctx context.Context, vpnIP string) error
+	AbortClaim(ctx context.Context, vpnIP string, generation int64) error
 	FinalizeLease(ctx context.Context, l redisstore.Lease) error
 	GetLease(ctx context.Context, vpnIP string) (redisstore.Lease, error)
 	ConditionalDeleteLease(ctx context.Context, vpnIP string, generation int64) (int, error)
 	ReturnSlots(ctx context.Context, ip string, portStart, portEnd int) error
 	SetUserVPN(ctx context.Context, username, vpnIP string) error
-	DeleteUserVPN(ctx context.Context, username string) error
+	DeleteUserVPN(ctx context.Context, username, vpnIP string) error
 	ListAllLeases(ctx context.Context) ([]redisstore.Lease, error)
 	FreeRatio(ctx context.Context) (float64, error)
 	AllocSlots(ctx context.Context, n int) (ip string, portStart, portEnd int, err error)
 	ActiveLeaseCount(ctx context.Context) (int, error)
-	InitPools(ctx context.Context) error
+	InitPools(ctx context.Context, force bool) error
 	GetCachedResponse(ctx context.Context, requestID string) ([]byte, bool, error)
 	SetCachedResponse(ctx context.Context, requestID string, data []byte) error
 }
@@ -98,11 +103,14 @@ func validateAllocateRequest(req api.AllocateRequest) error {
 	if strings.TrimSpace(req.Username) == "" {
 		return invalid("username is required")
 	}
-	if len(req.Username) > 253 {
-		return invalid("username too long (max 253 bytes)")
+	if len(req.Username) > 64 {
+		return invalid("username too long (max 64 bytes)")
 	}
-	if net.ParseIP(req.VpnIP) == nil {
-		return invalid("vpn_ip is not a valid IP address")
+	if strings.IndexFunc(req.Username, unicode.IsControl) >= 0 {
+		return invalid("username contains control characters")
+	}
+	if !isCanonicalIPv4(req.VpnIP) {
+		return invalid("vpn_ip must be a canonical IPv4 address")
 	}
 	if req.ClientIP != "" && net.ParseIP(req.ClientIP) == nil {
 		return invalid("client_ip is not a valid IP address")
@@ -110,18 +118,67 @@ func validateAllocateRequest(req api.AllocateRequest) error {
 	if strings.TrimSpace(req.RequestID) == "" {
 		return invalid("request_id is required")
 	}
+	if len(req.RequestID) > 256 || !isSafeIdentifier(req.RequestID) {
+		return invalid("request_id is invalid")
+	}
 	return nil
 }
 
 func validateReleaseRequest(req api.ReleaseRequest) error {
-	if net.ParseIP(req.VpnIP) == nil {
-		return invalid("vpn_ip is not a valid IP address")
+	if !isCanonicalIPv4(req.VpnIP) {
+		return invalid("vpn_ip must be a canonical IPv4 address")
 	}
 	if strings.TrimSpace(req.RequestID) == "" {
 		return invalid("request_id is required")
 	}
-	if req.Generation < 0 {
-		return invalid("generation must be >= 0")
+	if len(req.RequestID) > 256 || !isSafeIdentifier(req.RequestID) {
+		return invalid("request_id is invalid")
+	}
+	if req.Generation <= 0 {
+		return invalid("generation must be > 0")
+	}
+	return nil
+}
+
+func (c *Controller) validateVPNIP(vpnIP string) error {
+	ip := net.ParseIP(vpnIP)
+	_, network, err := net.ParseCIDR(c.cfg.VPNPrefix)
+	if err != nil || ip == nil || !network.Contains(ip) {
+		return invalid("vpn_ip is outside the configured VPN prefix")
+	}
+	return nil
+}
+
+func isCanonicalIPv4(value string) bool {
+	ip := net.ParseIP(value)
+	return ip != nil && ip.To4() != nil && ip.String() == value
+}
+
+func isSafeIdentifier(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || strings.ContainsRune("._:-", r) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validateSAInfo(sa api.SAInfo) error {
+	if strings.TrimSpace(sa.Username) == "" || len(sa.Username) > 64 || strings.IndexFunc(sa.Username, unicode.IsControl) >= 0 {
+		return invalid("active SA has an invalid username")
+	}
+	if !isCanonicalIPv4(sa.VpnIP) {
+		return invalid("active SA has an invalid VPN IPv4 address")
+	}
+	if sa.ClientIP != "" && net.ParseIP(sa.ClientIP) == nil {
+		return invalid("active SA has an invalid client IP address")
+	}
+	if len(sa.IKEUniqueID) > 256 || (sa.IKEUniqueID != "" && !isSafeIdentifier(sa.IKEUniqueID)) {
+		return invalid("active SA has an invalid IKE unique ID")
 	}
 	return nil
 }
@@ -198,9 +255,15 @@ func (c *Controller) Allocate(ctx context.Context, req api.AllocateRequest) (api
 	if err := validateAllocateRequest(req); err != nil {
 		return api.Lease{}, err
 	}
+	if err := c.validateVPNIP(req.VpnIP); err != nil {
+		return api.Lease{}, err
+	}
 
 	var cached api.Lease
 	if c.getCached(ctx, req.RequestID, &cached) {
+		if cached.Username != req.Username || cached.VpnIP != req.VpnIP {
+			return api.Lease{}, invalid("request_id was already used for a different allocation")
+		}
 		return cached, nil
 	}
 
@@ -212,6 +275,9 @@ func (c *Controller) Allocate(ctx context.Context, req api.AllocateRequest) (api
 		if claimed.Status == redisstore.StatusPending {
 			return api.Lease{}, ErrAllocationInProgress
 		}
+		if claimed.Username != req.Username {
+			return api.Lease{}, ErrLeaseIdentityMismatch
+		}
 		lease := toAPILease(claimed)
 		c.setCached(ctx, req.RequestID, lease)
 		log.Printf("audit: allocate request_id=%s username=%s vpn_ip=%s -> existing lease %s:%d-%d gen=%d",
@@ -222,7 +288,7 @@ func (c *Controller) Allocate(ctx context.Context, req api.AllocateRequest) (api
 	generation := claimed.Generation
 	lease, err := c.completeAllocation(ctx, req, generation)
 	if err != nil {
-		if abortErr := c.store.AbortClaim(ctx, req.VpnIP); abortErr != nil {
+		if abortErr := c.store.AbortClaim(ctx, req.VpnIP, generation); abortErr != nil {
 			log.Printf("WARNING: abort claim %s after allocate failure: %v", req.VpnIP, abortErr)
 		}
 		return api.Lease{}, err
@@ -283,11 +349,13 @@ func (c *Controller) completeAllocation(ctx context.Context, req api.AllocateReq
 		Generation:  generation,
 	}
 	if err := c.store.FinalizeLease(ctx, lease); err != nil {
-		if clErr := c.pg.CloseSession(ctx, sessionID); clErr != nil {
-			log.Printf("WARNING: close PG session %d after Redis finalize error: %v", sessionID, clErr)
-		}
 		if retErr := c.store.ReturnSlots(ctx, pubIP, portStart, portEnd); retErr != nil {
 			log.Printf("WARNING: return slots after Redis finalize error: %v", retErr)
+			// Keep the PG row open: reconcile can retry returning this range.
+			return redisstore.Lease{}, fmt.Errorf("finalize lease: %w (also failed to return slots: %v)", err, retErr)
+		}
+		if clErr := c.pg.CloseSession(ctx, sessionID); clErr != nil {
+			log.Printf("WARNING: close PG session %d after Redis finalize error: %v", sessionID, clErr)
 		}
 		return redisstore.Lease{}, fmt.Errorf("finalize lease: %w", err)
 	}
@@ -300,28 +368,38 @@ func (c *Controller) completeAllocation(ctx context.Context, req api.AllocateReq
 // ---------- release ----------
 
 type releaseCacheEntry struct {
-	Done bool `json:"done"`
+	Done       bool   `json:"done"`
+	VpnIP      string `json:"vpn_ip"`
+	Generation int64  `json:"generation"`
 }
 
 // Release releases the lease for req.VpnIP if req.Generation matches its
-// current generation (or is 0, meaning unconditional - used by reconcile).
-// A generation mismatch is treated as a stale, already-superseded request
+// current generation. A generation mismatch is treated as a stale, already-superseded request
 // and is a no-op, not an error (§5/§12): it must never delete a newer lease.
 func (c *Controller) Release(ctx context.Context, req api.ReleaseRequest) error {
 	if err := validateReleaseRequest(req); err != nil {
 		return err
 	}
+	if err := c.validateVPNIP(req.VpnIP); err != nil {
+		return err
+	}
 
 	var cached releaseCacheEntry
 	if c.getCached(ctx, req.RequestID, &cached) {
+		if cached.VpnIP != req.VpnIP || cached.Generation != req.Generation {
+			return invalid("request_id was already used for a different release")
+		}
 		return nil
 	}
 
 	lease, err := c.store.GetLease(ctx, req.VpnIP)
-	if err != nil {
+	if errors.Is(err, redisstore.ErrLeaseNotFound) {
 		// No lease at all: already released, idempotent no-op.
-		c.setCached(ctx, req.RequestID, releaseCacheEntry{Done: true})
+		c.setCached(ctx, req.RequestID, releaseCacheEntry{Done: true, VpnIP: req.VpnIP, Generation: req.Generation})
 		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get lease %s before release: %w", req.VpnIP, err)
 	}
 
 	result, err := c.store.ConditionalDeleteLease(ctx, req.VpnIP, req.Generation)
@@ -331,13 +409,15 @@ func (c *Controller) Release(ctx context.Context, req api.ReleaseRequest) error 
 
 	switch result {
 	case 1:
-		if clErr := c.pg.CloseSession(ctx, lease.PgSessionID); clErr != nil {
-			log.Printf("WARNING: PG close session %d failed (abuse log may be incomplete): %v", lease.PgSessionID, clErr)
-		}
 		if retErr := c.store.ReturnSlots(ctx, lease.PublicIP, lease.PortStart, lease.PortEnd); retErr != nil {
 			log.Printf("WARNING: return slots %s: %v", req.VpnIP, retErr)
+			// Leave the PG row open so periodic reconcile can recover the range.
+			return fmt.Errorf("return slots %s: %w", req.VpnIP, retErr)
 		}
-		if delErr := c.store.DeleteUserVPN(ctx, lease.Username); delErr != nil {
+		if clErr := c.pg.CloseSession(ctx, lease.PgSessionID); clErr != nil {
+			log.Printf("WARNING: PG close session %d failed (reconcile will retry): %v", lease.PgSessionID, clErr)
+		}
+		if delErr := c.store.DeleteUserVPN(ctx, lease.Username, lease.VpnIP); delErr != nil {
 			log.Printf("WARNING: delete user->vpn %s: %v", lease.Username, delErr)
 		}
 		poolmetrics.ReleasesTotal.Inc()
@@ -349,7 +429,7 @@ func (c *Controller) Release(ctx context.Context, req api.ReleaseRequest) error 
 		// Already gone (race with another release/reconcile). No-op.
 	}
 
-	c.setCached(ctx, req.RequestID, releaseCacheEntry{Done: true})
+	c.setCached(ctx, req.RequestID, releaseCacheEntry{Done: true, VpnIP: req.VpnIP, Generation: req.Generation})
 	log.Printf("audit: release request_id=%s vpn_ip=%s generation=%d result=%d", req.RequestID, req.VpnIP, req.Generation, result)
 	return nil
 }
@@ -369,6 +449,15 @@ func (c *Controller) Release(ctx context.Context, req api.ReleaseRequest) error 
 func (c *Controller) Reconcile(ctx context.Context, activeSAs []api.SAInfo) ([]api.Lease, error) {
 	activeVPNIPs := make(map[string]api.SAInfo, len(activeSAs))
 	for _, sa := range activeSAs {
+		if err := validateSAInfo(sa); err != nil {
+			return nil, err
+		}
+		if err := c.validateVPNIP(sa.VpnIP); err != nil {
+			return nil, err
+		}
+		if existing, ok := activeVPNIPs[sa.VpnIP]; ok && existing.Username != sa.Username {
+			return nil, invalid("conflicting active SAs share vpn_ip %s", sa.VpnIP)
+		}
 		activeVPNIPs[sa.VpnIP] = sa
 	}
 
@@ -378,11 +467,16 @@ func (c *Controller) Reconcile(ctx context.Context, activeSAs []api.SAInfo) ([]a
 	}
 
 	for _, l := range leases {
-		if _, ok := activeVPNIPs[l.VpnIP]; ok {
+		sa, active := activeVPNIPs[l.VpnIP]
+		if active && sa.Username == l.Username {
 			continue
 		}
-		log.Printf("reconcile: releasing stale lease for %s (%s)", l.VpnIP, l.Username)
-		result, err := c.store.ConditionalDeleteLease(ctx, l.VpnIP, 0)
+		if active {
+			log.Printf("reconcile: replacing lease for %s after identity changed from %q to %q", l.VpnIP, l.Username, sa.Username)
+		} else {
+			log.Printf("reconcile: releasing stale lease for %s (%s)", l.VpnIP, l.Username)
+		}
+		result, err := c.store.ConditionalDeleteLease(ctx, l.VpnIP, l.Generation)
 		if err != nil {
 			log.Printf("WARNING: reconcile delete lease %s: %v", l.VpnIP, err)
 			continue
@@ -390,19 +484,27 @@ func (c *Controller) Reconcile(ctx context.Context, activeSAs []api.SAInfo) ([]a
 		if result != 1 {
 			continue
 		}
+		if err := c.store.ReturnSlots(ctx, l.PublicIP, l.PortStart, l.PortEnd); err != nil {
+			log.Printf("WARNING: return slots %s: %v", l.VpnIP, err)
+			// Keep the PG row open so the orphan repair below can retry later.
+			continue
+		}
 		if err := c.pg.CloseSession(ctx, l.PgSessionID); err != nil {
 			log.Printf("WARNING: PG close session %d: %v", l.PgSessionID, err)
 		}
-		if err := c.store.ReturnSlots(ctx, l.PublicIP, l.PortStart, l.PortEnd); err != nil {
-			log.Printf("WARNING: return slots %s: %v", l.VpnIP, err)
-		}
-		if err := c.store.DeleteUserVPN(ctx, l.Username); err != nil {
+		if err := c.store.DeleteUserVPN(ctx, l.Username, l.VpnIP); err != nil {
 			log.Printf("WARNING: delete user %s: %v", l.Username, err)
 		}
 		poolmetrics.ReleasesTotal.Inc()
 		poolmetrics.ActiveLeases.Dec()
 	}
 
+	// Reload after deletions. Using the original snapshot here would make a
+	// replaced identity look present and skip its new allocation.
+	leases, err = c.store.ListAllLeases(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("reload leases after stale cleanup: %w", err)
+	}
 	leaseByVPN := make(map[string]redisstore.Lease, len(leases))
 	for _, l := range leases {
 		leaseByVPN[l.VpnIP] = l
@@ -413,10 +515,7 @@ func (c *Controller) Reconcile(ctx context.Context, activeSAs []api.SAInfo) ([]a
 			continue
 		}
 		log.Printf("reconcile: allocating missing lease for %s (%s)", vpnIP, sa.Username)
-		reqID := ""
-		if sa.IKEUniqueID != "" {
-			reqID = "reconcile:" + sa.IKEUniqueID
-		}
+		reqID := fmt.Sprintf("reconcile:%s:%s:%d", sa.IKEUniqueID, vpnIP, time.Now().UnixNano())
 		if _, err := c.Allocate(ctx, api.AllocateRequest{
 			Username: sa.Username, VpnIP: vpnIP, ClientIP: sa.ClientIP, RequestID: reqID,
 		}); err != nil {
@@ -451,9 +550,9 @@ func (c *Controller) Reconcile(ctx context.Context, activeSAs []api.SAInfo) ([]a
 // with the PG row it corresponds to). It returns their ports to the pool so
 // they are not permanently stranded.
 func (c *Controller) repairOrphanedPGSessions(ctx context.Context, finalLeases []redisstore.Lease) {
-	activeRanges := make(map[string]bool, len(finalLeases))
+	activeSessionIDs := make(map[int64]bool, len(finalLeases))
 	for _, l := range finalLeases {
-		activeRanges[rangeKey(l.PublicIP, l.PortStart, l.PortEnd)] = true
+		activeSessionIDs[l.PgSessionID] = true
 	}
 
 	openSessions, err := c.pg.ListOpenSessions(ctx)
@@ -463,18 +562,34 @@ func (c *Controller) repairOrphanedPGSessions(ctx context.Context, finalLeases [
 	}
 	for _, os := range openSessions {
 		key := rangeKey(os.PublicIP, os.PortStart, os.PortEnd)
-		if activeRanges[key] {
+		if activeSessionIDs[os.ID] {
 			continue
 		}
-		log.Printf("reconcile: closing orphaned PG session %d (%s %s) with no active lease", os.ID, os.Username, key)
-		if err := c.pg.CloseSession(ctx, os.ID); err != nil {
-			log.Printf("WARNING: reconcile close orphan session %d: %v", os.ID, err)
+		if overlapsActiveRange(os, finalLeases) {
+			log.Printf("WARNING: reconcile: orphan range %s overlaps an active lease; closing PG row without returning slots", key)
+			if err := c.pg.CloseSession(ctx, os.ID); err != nil {
+				log.Printf("WARNING: reconcile close orphan session %d: %v", os.ID, err)
+			}
 			continue
 		}
+		log.Printf("reconcile: repairing orphaned PG session %d (%s %s) with no active lease", os.ID, os.Username, key)
 		if err := c.store.ReturnSlots(ctx, os.PublicIP, os.PortStart, os.PortEnd); err != nil {
 			log.Printf("WARNING: reconcile return orphan slots %s: %v", key, err)
+			continue
+		}
+		if err := c.pg.CloseSession(ctx, os.ID); err != nil {
+			log.Printf("WARNING: reconcile close orphan session %d: %v", os.ID, err)
 		}
 	}
+}
+
+func overlapsActiveRange(os pglog.OpenSession, leases []redisstore.Lease) bool {
+	for _, l := range leases {
+		if l.PublicIP == os.PublicIP && os.PortStart <= l.PortEnd && l.PortStart <= os.PortEnd {
+			return true
+		}
+	}
+	return false
 }
 
 func rangeKey(publicIP string, portStart, portEnd int) string {
@@ -512,7 +627,7 @@ func InitPools(ctx context.Context, s *redisstore.Store, force bool) error {
 			return fmt.Errorf("refusing to init pools: %d active lease(s) exist (use --force to override)", n)
 		}
 	}
-	return s.InitPools(ctx)
+	return s.InitPools(ctx, force)
 }
 
 // shouldBlockInit is the pure guard predicate behind InitPools: refuse

@@ -18,7 +18,8 @@ connections {
     ikev2-eap {
         version = 2
         local_addrs  = %any
-        remote_addrs = %any
+		remote_addrs = %any
+		pools = vpn-pool
 
         # Modern, forward-secret proposals only.
         proposals = aes256gcm16-prfsha384-ecp384,aes256-sha256-modp2048
@@ -41,13 +42,20 @@ connections {
 
         children {
             net {
-                local_ts = 0.0.0.0/0,::/0
-                esp_proposals = aes256gcm16,aes256-sha256
+				# This deployment allocates/attributes IPv4 only.
+                local_ts = 0.0.0.0/0
+			esp_proposals = aes256gcm16-ecp384,aes256-sha256-modp2048
                 rekey_time = 1h
                 dpd_action = clear
             }
         }
     }
+}
+
+pools {
+	vpn-pool {
+		addrs = __VPN_PREFIX__
+	}
 }
 
 # EAP-RADIUS credentials are supplied by the eap-radius plugin config

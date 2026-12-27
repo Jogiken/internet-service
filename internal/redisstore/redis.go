@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/redis/go-redis/v9"
 	"jogiken.com/internet/pba-manager/internal/allocator"
@@ -13,6 +16,8 @@ import (
 )
 
 var ErrPoolExhausted = errors.New("port pool exhausted")
+var ErrMaintenance = errors.New("port pool maintenance in progress")
+var ErrLeaseNotFound = errors.New("lease not found")
 
 // pendingClaimTTL bounds how long a claimed-but-not-finalized lease can
 // block further allocation attempts for the same VPN IP. If the controller
@@ -24,6 +29,7 @@ const pendingClaimTTL = 30 * time.Second
 // idempotencyTTL bounds how long a cached allocate/release response is kept
 // for request_id-based retries (§5 of docs/containerization-migration.md).
 const idempotencyTTL = 10 * time.Minute
+const maintenanceTTL = 5 * time.Minute
 
 // Lease statuses stored in the "status" hash field.
 const (
@@ -42,7 +48,7 @@ type Lease struct {
 	ConnectedAt time.Time
 	// Generation is a monotonically increasing per-VPN-IP counter minted at
 	// claim time. Release only takes effect when the caller-supplied
-	// generation matches (or is 0, meaning unconditional/reconcile).
+	// generation matches.
 	Generation int64
 	// Status is "pending" for a claimed-but-not-yet-finalized lease, or
 	// "active" once FinalizeLease has populated the remaining fields. It is
@@ -58,6 +64,7 @@ type Store struct {
 func New(cfg *config.Config) (*Store, error) {
 	c := redis.NewClient(&redis.Options{
 		Addr:     cfg.Redis.Addr,
+		Username: cfg.Redis.Username,
 		Password: cfg.Redis.Password,
 		DB:       cfg.Redis.DB,
 	})
@@ -74,7 +81,31 @@ func (s *Store) Close() error {
 }
 
 // InitPools flushes all pba:pool:* keys and re-populates them from scratch.
-func (s *Store) InitPools(ctx context.Context) error {
+func (s *Store) InitPools(ctx context.Context, force bool) error {
+	token := strconv.FormatInt(time.Now().UnixNano(), 10)
+	locked, err := s.client.SetNX(ctx, "pba:maintenance:init", token, maintenanceTTL).Result()
+	if err != nil {
+		return fmt.Errorf("acquire pool maintenance lock: %w", err)
+	}
+	if !locked {
+		return ErrMaintenance
+	}
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.client.Eval(releaseCtx, releaseMaintenanceLuaScript, []string{"pba:maintenance:init"}, token).Err()
+	}()
+
+	if !force {
+		n, err := s.ActiveLeaseCount(ctx)
+		if err != nil {
+			return fmt.Errorf("check leases while maintenance lock held: %w", err)
+		}
+		if n > 0 {
+			return fmt.Errorf("refusing to init pools: %d active or pending lease(s) exist", n)
+		}
+	}
+
 	pipe := s.client.Pipeline()
 	for _, ip := range s.cfg.PublicIPs {
 		key := allocator.PoolKey(ip)
@@ -149,6 +180,9 @@ func (s *Store) AllocSlots(ctx context.Context, N int) (ip string, portStart, po
 
 // ReturnSlots returns a contiguous port range back to the pool.
 func (s *Store) ReturnSlots(ctx context.Context, ip string, portStart, portEnd int) error {
+	if err := s.validatePoolRange(ip, portStart, portEnd); err != nil {
+		return err
+	}
 	key := allocator.PoolKey(ip)
 	slotSize := s.cfg.MinSlotSize
 	var members []redis.Z
@@ -166,10 +200,25 @@ func genKey(vpnIP string) string      { return "pba:gen:" + vpnIP }
 func userKey(username string) string  { return "pba:user:" + username }
 func idemKey(requestID string) string { return "pba:idem:" + requestID }
 
+const deleteUserVPNLuaScript = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+`
+
+const releaseMaintenanceLuaScript = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+`
+
 // ClaimLuaScript atomically claims the lease slot for a VPN IP.
 //
 // KEYS[1] = lease hash key (pba:lease:vpn:<ip>)
 // KEYS[2] = generation counter key (pba:gen:<vpn_ip>)
+// KEYS[3] = pool maintenance lock key
 // ARGV[1] = username
 // ARGV[2] = vpn_ip
 // ARGV[3] = client_ip
@@ -186,6 +235,9 @@ func idemKey(requestID string) string { return "pba:idem:" + requestID }
 // caller re-reads the hash with HGETALL to decide how to respond (§5:
 // allocate is idempotent - an existing active lease is simply returned).
 const ClaimLuaScript = `
+if redis.call('EXISTS', KEYS[3]) == 1 then
+    return {'maintenance'}
+end
 local exists = redis.call('EXISTS', KEYS[1])
 if exists == 1 then
     return {'existing'}
@@ -202,13 +254,53 @@ redis.call('PEXPIRE', KEYS[1], ARGV[5])
 return {'new', tostring(gen)}
 `
 
+// FinalizeLuaScript atomically turns the exact pending generation into an
+// active lease. A timed-out worker must never be able to overwrite a newer
+// claim created for the same VPN IP.
+const FinalizeLuaScript = `
+local exists = redis.call('EXISTS', KEYS[1])
+if exists == 0 then
+    return 0
+end
+local cur = redis.call('HGET', KEYS[1], 'generation')
+local status = redis.call('HGET', KEYS[1], 'status')
+if cur ~= ARGV[1] or status ~= 'pending' then
+    return -1
+end
+redis.call('HSET', KEYS[1],
+    'username', ARGV[2],
+    'vpn_ip', ARGV[3],
+    'public_ip', ARGV[4],
+    'port_start', ARGV[5],
+    'port_end', ARGV[6],
+    'client_ip', ARGV[7],
+    'pg_session_id', ARGV[8],
+    'connected_at', ARGV[9],
+    'status', 'active')
+redis.call('PERSIST', KEYS[1])
+return 1
+`
+
+// AbortClaimLuaScript removes only the pending generation owned by the
+// caller. It deliberately refuses to delete active leases or newer claims.
+const AbortClaimLuaScript = `
+local exists = redis.call('EXISTS', KEYS[1])
+if exists == 0 then
+    return 0
+end
+local cur = redis.call('HGET', KEYS[1], 'generation')
+local status = redis.call('HGET', KEYS[1], 'status')
+if cur ~= ARGV[1] or status ~= 'pending' then
+    return -1
+end
+redis.call('DEL', KEYS[1])
+return 1
+`
+
 // ReleaseLuaScript conditionally deletes a lease hash.
 //
 // KEYS[1] = lease hash key
-// ARGV[1] = expected generation as a string ("0" means unconditional,
-//
-//	used by reconcile to clear leases whose generation the caller
-//	does not know/care about)
+// ARGV[1] = expected positive generation as a string
 //
 // Returns (as an integer):
 //
@@ -222,11 +314,9 @@ local exists = redis.call('EXISTS', KEYS[1])
 if exists == 0 then
     return 0
 end
-if ARGV[1] ~= '0' then
-    local cur = redis.call('HGET', KEYS[1], 'generation')
-    if cur ~= ARGV[1] then
-        return -1
-    end
+local cur = redis.call('HGET', KEYS[1], 'generation')
+if cur ~= ARGV[1] then
+    return -1
 end
 redis.call('DEL', KEYS[1])
 return 1
@@ -245,7 +335,7 @@ return 1
 func (s *Store) ClaimLease(ctx context.Context, vpnIP, username, clientIP string) (lease Lease, isNew bool, err error) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	res, err := s.client.Eval(ctx, ClaimLuaScript,
-		[]string{leaseKey(vpnIP), genKey(vpnIP)},
+		[]string{leaseKey(vpnIP), genKey(vpnIP), "pba:maintenance:init"},
 		username, vpnIP, clientIP, now, strconv.Itoa(int(pendingClaimTTL/time.Millisecond)),
 	).Result()
 	if err != nil {
@@ -270,6 +360,8 @@ func (s *Store) ClaimLease(ctx context.Context, vpnIP, username, clientIP string
 			return Lease{}, false, gerr
 		}
 		return l, false, nil
+	case "maintenance":
+		return Lease{}, false, ErrMaintenance
 	default:
 		return Lease{}, false, fmt.Errorf("unexpected claim status %q for %s", status, vpnIP)
 	}
@@ -280,32 +372,26 @@ func (s *Store) ClaimLease(ctx context.Context, vpnIP, username, clientIP string
 // Generation returned by the preceding ClaimLease.
 func (s *Store) FinalizeLease(ctx context.Context, l Lease) error {
 	key := leaseKey(l.VpnIP)
-	fields := map[string]interface{}{
-		"username":      l.Username,
-		"vpn_ip":        l.VpnIP,
-		"public_ip":     l.PublicIP,
-		"port_start":    strconv.Itoa(l.PortStart),
-		"port_end":      strconv.Itoa(l.PortEnd),
-		"client_ip":     l.ClientIP,
-		"pg_session_id": strconv.FormatInt(l.PgSessionID, 10),
-		"connected_at":  l.ConnectedAt.Format(time.RFC3339),
-		"generation":    strconv.FormatInt(l.Generation, 10),
-		"status":        StatusActive,
+	res, err := s.client.Eval(ctx, FinalizeLuaScript, []string{key},
+		strconv.FormatInt(l.Generation, 10), l.Username, l.VpnIP, l.PublicIP,
+		strconv.Itoa(l.PortStart), strconv.Itoa(l.PortEnd), l.ClientIP,
+		strconv.FormatInt(l.PgSessionID, 10), l.ConnectedAt.Format(time.RFC3339),
+	).Int()
+	if err != nil {
+		return fmt.Errorf("finalize lease %s: %w", l.VpnIP, err)
 	}
-	if err := s.client.HSet(ctx, key, fields).Err(); err != nil {
-		return fmt.Errorf("hset finalize lease %s: %w", l.VpnIP, err)
-	}
-	if err := s.client.Persist(ctx, key).Err(); err != nil {
-		return fmt.Errorf("persist lease %s: %w", l.VpnIP, err)
+	if res != 1 {
+		return fmt.Errorf("finalize lease %s generation %d refused: pending claim missing or superseded", l.VpnIP, l.Generation)
 	}
 	return nil
 }
 
 // AbortClaim deletes a pending claim that failed before FinalizeLease,
 // freeing the VPN IP for a new allocation attempt.
-func (s *Store) AbortClaim(ctx context.Context, vpnIP string) error {
-	if err := s.client.Del(ctx, leaseKey(vpnIP)).Err(); err != nil {
-		return fmt.Errorf("abort claim %s: %w", vpnIP, err)
+func (s *Store) AbortClaim(ctx context.Context, vpnIP string, generation int64) error {
+	if _, err := s.client.Eval(ctx, AbortClaimLuaScript, []string{leaseKey(vpnIP)},
+		strconv.FormatInt(generation, 10)).Result(); err != nil {
+		return fmt.Errorf("abort claim %s generation %d: %w", vpnIP, generation, err)
 	}
 	return nil
 }
@@ -316,15 +402,28 @@ func (s *Store) GetLease(ctx context.Context, vpnIP string) (Lease, error) {
 		return Lease{}, fmt.Errorf("hgetall lease %s: %w", vpnIP, err)
 	}
 	if len(m) == 0 {
-		return Lease{}, fmt.Errorf("lease not found for %s", vpnIP)
+		return Lease{}, fmt.Errorf("%w for %s", ErrLeaseNotFound, vpnIP)
 	}
-	return parseLease(m)
+	l, err := parseLease(m)
+	if err != nil {
+		return Lease{}, err
+	}
+	if l.VpnIP != vpnIP {
+		return Lease{}, fmt.Errorf("lease key/hash VPN IP mismatch: key=%s hash=%s", vpnIP, l.VpnIP)
+	}
+	if err := s.validateLeaseConfig(l); err != nil {
+		return Lease{}, err
+	}
+	return l, nil
 }
 
 // ConditionalDeleteLease deletes the lease for vpnIP if its stored
-// generation matches, or unconditionally if generation is 0. It returns 1
-// (deleted), 0 (already gone) or -1 (generation mismatch, not deleted).
+// generation matches. It returns 1 (deleted), 0 (already gone) or -1
+// (generation mismatch, not deleted).
 func (s *Store) ConditionalDeleteLease(ctx context.Context, vpnIP string, generation int64) (int, error) {
+	if generation <= 0 {
+		return 0, fmt.Errorf("release generation must be positive")
+	}
 	res, err := s.client.Eval(ctx, ReleaseLuaScript, []string{leaseKey(vpnIP)}, strconv.FormatInt(generation, 10)).Result()
 	if err != nil {
 		return 0, fmt.Errorf("release lua %s: %w", vpnIP, err)
@@ -358,14 +457,19 @@ func (s *Store) SetCachedResponse(ctx context.Context, requestID string, data []
 	return nil
 }
 
-// ActiveLeaseCount returns the number of currently active leases. Used by
-// the InitPools guard to refuse re-initializing pools while leases exist.
+// ActiveLeaseCount returns the number of active or pending lease keys. The
+// InitPools guard must count pending claims too, or it could reset the pool
+// underneath an allocation that has not finalized yet.
 func (s *Store) ActiveLeaseCount(ctx context.Context) (int, error) {
-	leases, err := s.ListAllLeases(ctx)
-	if err != nil {
-		return 0, err
+	count := 0
+	iter := s.client.Scan(ctx, 0, "pba:lease:vpn:*", 0).Iterator()
+	for iter.Next(ctx) {
+		count++
 	}
-	return len(leases), nil
+	if err := iter.Err(); err != nil {
+		return 0, fmt.Errorf("scan leases: %w", err)
+	}
+	return count, nil
 }
 
 func (s *Store) SetUserVPN(ctx context.Context, username, vpnIP string) error {
@@ -383,8 +487,8 @@ func (s *Store) GetUserVPN(ctx context.Context, username string) (string, error)
 	return v, nil
 }
 
-func (s *Store) DeleteUserVPN(ctx context.Context, username string) error {
-	if err := s.client.Del(ctx, userKey(username)).Err(); err != nil {
+func (s *Store) DeleteUserVPN(ctx context.Context, username, vpnIP string) error {
+	if err := s.client.Eval(ctx, deleteUserVPNLuaScript, []string{userKey(username)}, vpnIP).Err(); err != nil {
 		return fmt.Errorf("del user %s: %w", username, err)
 	}
 	return nil
@@ -418,6 +522,18 @@ func (s *Store) ListAllLeases(ctx context.Context) ([]Lease, error) {
 		}
 		if l.Status != StatusActive {
 			continue
+		}
+		if k != leaseKey(l.VpnIP) {
+			return nil, fmt.Errorf("lease key/hash VPN IP mismatch: key=%s hash=%s", k, l.VpnIP)
+		}
+		if err := s.validateLeaseConfig(l); err != nil {
+			return nil, fmt.Errorf("validate lease %s: %w", k, err)
+		}
+		for _, existing := range leases {
+			if existing.PublicIP == l.PublicIP && l.PortStart <= existing.PortEnd && existing.PortStart <= l.PortEnd {
+				return nil, fmt.Errorf("overlapping active lease ranges on %s: %d-%d and %d-%d",
+					l.PublicIP, existing.PortStart, existing.PortEnd, l.PortStart, l.PortEnd)
+			}
 		}
 		leases = append(leases, l)
 	}
@@ -454,8 +570,11 @@ func parseLease(m map[string]string) (Lease, error) {
 	if status == "" {
 		status = StatusActive // backward-compat: pre-generation leases had no status field
 	}
+	if status != StatusPending && status != StatusActive {
+		return Lease{}, fmt.Errorf("invalid lease status %q", status)
+	}
 	connAt, _ := time.Parse(time.RFC3339, m["connected_at"])
-	return Lease{
+	l := Lease{
 		Username:    m["username"],
 		VpnIP:       m["vpn_ip"],
 		PublicIP:    m["public_ip"],
@@ -466,7 +585,59 @@ func parseLease(m map[string]string) (Lease, error) {
 		ConnectedAt: connAt,
 		Generation:  atoi64OrZero(m["generation"]),
 		Status:      status,
-	}, nil
+	}
+	vpnIP := net.ParseIP(l.VpnIP)
+	if strings.TrimSpace(l.Username) == "" || len(l.Username) > 64 ||
+		strings.IndexFunc(l.Username, unicode.IsControl) >= 0 ||
+		vpnIP == nil || vpnIP.To4() == nil || vpnIP.String() != l.VpnIP || l.Generation <= 0 || l.ConnectedAt.IsZero() {
+		return Lease{}, fmt.Errorf("invalid common lease fields")
+	}
+	if l.ClientIP != "" && net.ParseIP(l.ClientIP) == nil {
+		return Lease{}, fmt.Errorf("invalid lease client IP")
+	}
+	if status == StatusActive {
+		publicIP := net.ParseIP(l.PublicIP)
+		if publicIP == nil || publicIP.To4() == nil ||
+			l.PortStart < 1 || l.PortEnd > 65535 || l.PortStart > l.PortEnd ||
+			l.PgSessionID <= 0 {
+			return Lease{}, fmt.Errorf("invalid active lease fields")
+		}
+	}
+	return l, nil
+}
+
+func (s *Store) validateLeaseConfig(l Lease) error {
+	_, vpnNetwork, err := net.ParseCIDR(s.cfg.VPNPrefix)
+	if err != nil || !vpnNetwork.Contains(net.ParseIP(l.VpnIP)) {
+		return fmt.Errorf("VPN IP %s is outside configured prefix %s", l.VpnIP, s.cfg.VPNPrefix)
+	}
+	if l.Status == StatusActive {
+		return s.validatePoolRange(l.PublicIP, l.PortStart, l.PortEnd)
+	}
+	return nil
+}
+
+func (s *Store) validatePoolRange(publicIP string, portStart, portEnd int) error {
+	if s.cfg.MinSlotSize <= 0 {
+		return fmt.Errorf("configured min_slot_size must be positive")
+	}
+	ip := net.ParseIP(publicIP)
+	allowed := false
+	for _, configured := range s.cfg.PublicIPs {
+		if ip != nil && ip.Equal(net.ParseIP(configured)) {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return fmt.Errorf("public IP %q is not in the configured pool", publicIP)
+	}
+	if portStart < s.cfg.PortStart || portEnd > s.cfg.PortEnd || portStart > portEnd ||
+		(portStart-s.cfg.PortStart)%s.cfg.MinSlotSize != 0 ||
+		(portEnd-portStart+1)%s.cfg.MinSlotSize != 0 {
+		return fmt.Errorf("port range %d-%d is outside or misaligned with the configured pool", portStart, portEnd)
+	}
+	return nil
 }
 
 func atoiOrZero(s string) int {

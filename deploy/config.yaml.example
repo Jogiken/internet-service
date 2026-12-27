@@ -31,6 +31,7 @@ adaptive_tiers:
 # PBA_REDIS_PASSWORD / PBA_REDIS_PASSWORD_FILE.
 redis:
   addr: "127.0.0.1:6379"
+  username: "pba"
   password: ""
   db: 0
 

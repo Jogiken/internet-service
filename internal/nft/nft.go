@@ -3,7 +3,9 @@ package nft
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"os/exec"
+	"regexp"
 	"strings"
 
 	"jogiken.com/internet/pba-manager/internal/api"
@@ -16,22 +18,43 @@ import (
 // (and any other tables, notably Docker's own) is never touched. See
 // docs/containerization-migration.md §4.
 func Regenerate(table, chain, iface string, leases []api.Lease) error {
-	script := buildScript(table, chain, iface, leases)
+	script, err := buildScript(table, chain, iface, leases)
+	if err != nil {
+		return err
+	}
 	return runNft(script)
 }
 
-func buildScript(table, chain, iface string, leases []api.Lease) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "flush chain %s %s\n", table, chain)
-	for _, l := range leases {
-		// Port-range SNAT requires a protocol match; cover TCP and UDP together.
-		fmt.Fprintf(&b, "add rule %s %s ip saddr %s oifname %q meta l4proto { tcp, udp } snat to %s:%d-%d\n",
-			table, chain, l.VpnIP, iface, l.PublicIP, l.PortStart, l.PortEnd)
-		// ICMP has no ports; translate source IP only.
-		fmt.Fprintf(&b, "add rule %s %s ip saddr %s oifname %q meta l4proto icmp snat to %s\n",
-			table, chain, l.VpnIP, iface, l.PublicIP)
+var nftIdentifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*$`)
+var interfaceName = regexp.MustCompile(`^[A-Za-z0-9_.:-]+$`)
+
+func buildScript(table, chain, iface string, leases []api.Lease) (string, error) {
+	tableParts := strings.Fields(table)
+	if len(tableParts) != 2 || tableParts[0] != "ip" || !nftIdentifier.MatchString(tableParts[1]) {
+		return "", fmt.Errorf("invalid nftables table %q", table)
 	}
-	return b.String()
+	if !nftIdentifier.MatchString(chain) {
+		return "", fmt.Errorf("invalid nftables chain %q", chain)
+	}
+	if iface == "" || len(iface) > 15 || !interfaceName.MatchString(iface) {
+		return "", fmt.Errorf("invalid external interface %q", iface)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "flush chain ip %s %s\n", tableParts[1], chain)
+	for _, l := range leases {
+		vpnIP := net.ParseIP(l.VpnIP)
+		publicIP := net.ParseIP(l.PublicIP)
+		if vpnIP == nil || vpnIP.To4() == nil || publicIP == nil || publicIP.To4() == nil {
+			return "", fmt.Errorf("lease contains non-IPv4 address: vpn=%q public=%q", l.VpnIP, l.PublicIP)
+		}
+		if l.PortStart < 1 || l.PortEnd > 65535 || l.PortStart > l.PortEnd {
+			return "", fmt.Errorf("lease contains invalid port range %d-%d", l.PortStart, l.PortEnd)
+		}
+		// Port-range SNAT requires a protocol match; cover TCP and UDP together.
+		fmt.Fprintf(&b, "add rule ip %s %s ip saddr %s oifname %q meta l4proto { tcp, udp } snat to %s:%d-%d\n",
+			tableParts[1], chain, vpnIP.String(), iface, publicIP.String(), l.PortStart, l.PortEnd)
+	}
+	return b.String(), nil
 }
 
 func runNft(script string) error {

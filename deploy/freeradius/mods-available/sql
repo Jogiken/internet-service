@@ -23,7 +23,8 @@ sql {
     port      = 5432
     login     = "freeradius"
     password  = "$ENV{RADIUS_DB_PASSWORD}"
-    radius_db = "radius"
+	radius_db = "radius"
+	sql_user_name = "%{User-Name}"
 
     pool {
         start        = 5
