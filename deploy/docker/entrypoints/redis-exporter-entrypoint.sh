@@ -11,6 +11,7 @@ if [ ! -f /run/secrets/redis_exporter_password ]; then
 	exit 1
 fi
 export REDIS_USER=exporter
-export REDIS_PASSWORD="$(cat /run/secrets/redis_exporter_password)"
+REDIS_PASSWORD="$(cat /run/secrets/redis_exporter_password)"
+export REDIS_PASSWORD
 
 exec /redis_exporter --redis.addr=redis://redis:6379 --web.listen-address=0.0.0.0:9121
