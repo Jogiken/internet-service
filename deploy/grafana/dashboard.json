@@ -419,7 +419,7 @@
       "targets": [
         {
           "datasource": { "type": "postgres", "uid": "pba-postgres" },
-          "rawSql": "SELECT id, username, vpn_ip::text, public_ip::text, port_start, port_end, client_ip::text, connected_at AT TIME ZONE 'Asia/Tokyo' AS connected_at, disconnected_at AT TIME ZONE 'Asia/Tokyo' AS disconnected_at FROM pba_sessions WHERE public_ip = '$public_ip'::inet AND $port BETWEEN port_start AND port_end AND connected_at <= '$abuse_time'::timestamptz AND (disconnected_at IS NULL OR disconnected_at >= '$abuse_time'::timestamptz)",
+          "rawSql": "SELECT id, username, vpn_ip::text, public_ip::text, port_start, port_end, client_ip::text, connected_at AT TIME ZONE 'Asia/Tokyo' AS connected_at, disconnected_at AT TIME ZONE 'Asia/Tokyo' AS disconnected_at FROM pba_sessions WHERE public_ip = ${public_ip:sqlstring}::inet AND ${port:sqlstring}::integer BETWEEN port_start AND port_end AND connected_at <= ${abuse_time:sqlstring}::timestamptz AND (disconnected_at IS NULL OR disconnected_at >= ${abuse_time:sqlstring}::timestamptz)",
           "format": "table"
         }
       ]

@@ -5,7 +5,7 @@
 # web/index.php keys off REMOTE_ADDR, so it must reflect the real client IP
 # and never X-Forwarded-For).
 
-fastcgi_pass    web:9000;
+fastcgi_pass    unix:/var/run/php-fpm/php-fpm.sock;
 fastcgi_index   index.php;
 
 include         fastcgi_params;

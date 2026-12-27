@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Session struct {
@@ -19,29 +19,38 @@ type Session struct {
 }
 
 type PGLog struct {
-	conn *pgx.Conn
+	pool *pgxpool.Pool
 }
 
 func New(ctx context.Context, dsn string) (*PGLog, error) {
-	cfg, err := pgx.ParseConfig(dsn)
-	if err != nil {
-		return nil, fmt.Errorf("pgx parse dsn: %w", err)
+	if dsn == "" {
+		return nil, fmt.Errorf("postgres DSN is required")
 	}
-	cfg.RuntimeParams["timezone"] = "Asia/Tokyo"
-	conn, err := pgx.ConnectConfig(ctx, cfg)
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		// Do not wrap parser details: they may echo a DSN containing a password.
+		return nil, fmt.Errorf("invalid postgres DSN")
+	}
+	cfg.ConnConfig.RuntimeParams["timezone"] = "Asia/Tokyo"
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("pgx connect: %w", err)
 	}
-	return &PGLog{conn: conn}, nil
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("pgx ping: %w", err)
+	}
+	return &PGLog{pool: pool}, nil
 }
 
 func (p *PGLog) Close(ctx context.Context) error {
-	return p.conn.Close(ctx)
+	p.pool.Close()
+	return nil
 }
 
 // Migrate creates the pba_sessions table and indexes if they do not exist.
 func (p *PGLog) Migrate(ctx context.Context) error {
-	_, err := p.conn.Exec(ctx, `
+	_, err := p.pool.Exec(ctx, `
 CREATE TABLE IF NOT EXISTS pba_sessions (
     id              BIGSERIAL PRIMARY KEY,
     username        TEXT NOT NULL,
@@ -77,7 +86,7 @@ func (p *PGLog) InsertSession(ctx context.Context, s Session) (int64, error) {
 	if s.ClientIP != "" {
 		clientIP = &s.ClientIP
 	}
-	err := p.conn.QueryRow(ctx, `
+	err := p.pool.QueryRow(ctx, `
 INSERT INTO pba_sessions (username, vpn_ip, public_ip, port_start, port_end, client_ip, connected_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7)
 RETURNING id`,
@@ -91,7 +100,7 @@ RETURNING id`,
 
 // CloseSession sets disconnected_at to now() for the given session ID.
 func (p *PGLog) CloseSession(ctx context.Context, id int64) error {
-	_, err := p.conn.Exec(ctx,
+	_, err := p.pool.Exec(ctx,
 		`UPDATE pba_sessions SET disconnected_at = now() WHERE id = $1`, id)
 	if err != nil {
 		return fmt.Errorf("close session %d: %w", id, err)
@@ -114,7 +123,7 @@ type OpenSession struct {
 
 // ListOpenSessions returns all pba_sessions rows that have not been closed.
 func (p *PGLog) ListOpenSessions(ctx context.Context) ([]OpenSession, error) {
-	rows, err := p.conn.Query(ctx, `
+	rows, err := p.pool.Query(ctx, `
 SELECT id, username, host(vpn_ip), host(public_ip), port_start, port_end
 FROM pba_sessions
 WHERE disconnected_at IS NULL`)

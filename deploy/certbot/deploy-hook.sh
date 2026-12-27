@@ -48,7 +48,10 @@ if [ "$leaf_pub" != "$key_pub" ]; then
 fi
 
 cat "$TMP"/le-chain-*.pem > "$TMP/.bundle"
-if ! openssl verify -untrusted "$TMP/.bundle" "$TMP/cert.pem" >/dev/null; then
+# Treat the last supplied intermediate as a temporary trust anchor. This
+# verifies the issued leaf/intermediate signatures for both staging and
+# production without depending on the host trust store trusting LE staging.
+if ! openssl verify -partial_chain -trusted "$TMP/.bundle" "$TMP/cert.pem" >/dev/null; then
     echo "FATAL: chain verification failed, aborting deploy" >&2
     exit 1
 fi

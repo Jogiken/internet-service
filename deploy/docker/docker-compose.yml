@@ -10,10 +10,8 @@
 # `docker compose up --scale pba-controller=N` with N>1 (§5, §14).
 #
 # --- image pinning --------------------------------------------------------
-# Services below are pinned to major/stable tags, not digests. Before
-# production cut-over, resolve and pin each `image:` to its digest
-# (`docker inspect --format '{{index .RepoDigests 0}}' <image>`) and track
-# base-image bumps via explicit PRs (§9).
+# Every pulled image is pinned to the manifest-list digest resolved on
+# 2026-10-05. Update tag and digest together via an explicit reviewed PR.
 #
 # --- firewall backend ------------------------------------------------------
 # This compose assumes the Docker Engine's default iptables-nft backend
@@ -46,16 +44,12 @@ x-logging: &default-logging
 secrets:
   pg_root_password:
     file: ./secrets/pg_root_password
-  # redis-server has ONE global `--requirepass`; pba-controller and web
-  # authenticate as the same default user, so all three secret *names*
-  # below intentionally point at the same underlying file — single source
-  # of truth, distinct *_FILE env var names to match the agreed contract.
-  redis_password:
-    file: ./secrets/redis_password
   pba_redis_password:
-    file: ./secrets/redis_password
+    file: ./secrets/pba_redis_password
   web_redis_password:
-    file: ./secrets/redis_password
+    file: ./secrets/web_redis_password
+  redis_exporter_password:
+    file: ./secrets/redis_exporter_password
   pba_pg_dsn:
     file: ./secrets/pba_pg_dsn
   pba_api_token:
@@ -66,10 +60,13 @@ secrets:
     file: ./secrets/radius_shared_secret
   grafana_admin_password:
     file: ./secrets/grafana_admin_password
+  postgres_exporter_dsn:
+    file: ./secrets/postgres_exporter_dsn
 
 volumes:
   vici-socket:
   swanctl-creds:
+  php-socket:
   le-certs:
   acme-webroot:
   pg-data:
@@ -78,14 +75,28 @@ volumes:
   grafana-data:
 
 networks:
+  frontend:
+    name: vpn-frontend
+    driver: bridge
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: vpn-frontend0
   backend:
     name: vpn-backend
     driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: vpn-backend0
+    ipam:
+      config:
+        - subnet: ${VPN_BACKEND_SUBNET}
+          gateway: ${VPN_BACKEND_GATEWAY}
 
 services:
   # ---------------------------------------------------------------------
   postgres:
-    image: postgres:16
+    build:
+      context: ../postgres
+      dockerfile: Dockerfile
     restart: unless-stopped
     networks: [backend]
     environment:
@@ -104,6 +115,7 @@ services:
     volumes:
       - pg-data:/var/lib/postgresql/data
       - ../postgres/initdb:/docker-entrypoint-initdb.d:ro
+      - ../postgres/migrations:/opt/pba-migrations:ro
       - ../../schema:/docker-entrypoint-initdb.d/sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
@@ -121,16 +133,18 @@ services:
 
   # ---------------------------------------------------------------------
   redis:
-    image: redis:7
+    build:
+      context: ../redis
+      dockerfile: Dockerfile
     restart: unless-stopped
     networks: [backend]
-    secrets: [redis_password]
+    secrets: [pba_redis_password, web_redis_password, redis_exporter_password]
     entrypoint: ["/usr/local/bin/redis-entrypoint.sh"]
     volumes:
       - redis-data:/data
       - ./entrypoints/redis-entrypoint.sh:/usr/local/bin/redis-entrypoint.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a \"$$(cat /run/secrets/redis_password)\" --no-auth-warning ping | grep -q PONG"]
+      test: ["CMD-SHELL", "redis-cli --user pba -a \"$$(cat /run/secrets/pba_redis_password)\" --no-auth-warning ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -195,17 +209,14 @@ services:
     volumes:
       - vici-socket:/run/vici
       - ./config.yaml:/etc/pba-manager/config.yaml:ro
+    group_add: ["4242"] # fixed ipsec group; grants access to charon.vici
     depends_on:
       - pba-controller
     cap_drop: [ALL]
-    # NET_ADMIN: nft rewrites in the host netns (§2/§4). DAC_OVERRIDE:
-    # charon (deploy/strongswan image) drops privileges and leaves the
-    # shared vici socket owned ipsec(100):ipsec(101) mode 0660 — verified
-    # empirically during the strongswan smoke test ("connecting to
-    # 'unix:///run/vici/charon.vici' failed: Permission denied" for a root
-    # process without this cap). The agent runs as root (uid 0), which
-    # doesn't match the socket owner, so connecting needs DAC_OVERRIDE.
-    cap_add: [NET_ADMIN, DAC_OVERRIDE]
+    # NET_ADMIN: nft/conntrack rewrites in the host netns (§2/§4). VICI
+    # access uses the fixed supplementary ipsec group, so DAC_OVERRIDE is
+    # not needed.
+    cap_add: [NET_ADMIN]
     security_opt: [no-new-privileges:true]
     logging: *default-logging
     # metrics served on host netns 0.0.0.0:9101 directly (network_mode:
@@ -221,12 +232,14 @@ services:
     network_mode: host
     environment:
       ACME_DOMAIN: ${ACME_DOMAIN}
+      VPN_PREFIX: ${VPN_PREFIX}
       RADIUS_SHARED_SECRET_FILE: /run/secrets/radius_shared_secret
       TZ: ${TZ:-Asia/Tokyo}
     secrets: [radius_shared_secret]
     volumes:
       - vici-socket:/run/vici
       - swanctl-creds:/etc/swanctl
+    group_add: ["4242"] # fixed ipsec group for the root-run swanctl sidecar
     cap_drop: [ALL]
     # All of the below were determined empirically by actually running this
     # image (not just read from docs), see deploy/strongswan/entrypoint.sh
@@ -239,13 +252,9 @@ services:
     #                           failed"
     #   CHOWN                - charon chowns the vici/stroke unix sockets to
     #                           the ipsec group after the drop
-    #   DAC_OVERRIDE          - entrypoint.sh's swanctl invocations (run as
-    #                           root, not the ipsec user) need to read/connect
-    #                           to files owned by `ipsec` (the vici socket)
-    #                           and by the certbot container's root user (the
-    #                           private key in the shared swanctl-creds
-    #                           volume) — two different UID spaces
-    cap_add: [NET_ADMIN, SETUID, SETGID, SETPCAP, CHOWN, DAC_OVERRIDE]
+    # The sidecar reads root-owned certbot files and reaches VICI via group
+    # 4242, so DAC_OVERRIDE is intentionally omitted.
+    cap_add: [NET_ADMIN, SETUID, SETGID, SETPCAP, CHOWN]
     security_opt: [no-new-privileges:true]
     read_only: true
     tmpfs:
@@ -254,7 +263,9 @@ services:
 
   # ---------------------------------------------------------------------
   freeradius:
-    image: freeradius/freeradius-server:latest
+    build:
+      context: ../freeradius
+      dockerfile: Dockerfile
     restart: unless-stopped
     networks: [backend]
     ports:
@@ -280,6 +291,7 @@ services:
       postgres: { condition: service_healthy }
     logging: *default-logging
     cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, CHOWN]
     security_opt: [no-new-privileges:true]
 
   # ---------------------------------------------------------------------
@@ -293,17 +305,20 @@ services:
       WEB_PG_CONNSTR_FILE: /run/secrets/web_pg_connstr
       WEB_REDIS_HOST: redis
       WEB_REDIS_PORT: "6379"
+      WEB_REDIS_USERNAME: web
       WEB_REDIS_PASSWORD_FILE: /run/secrets/web_redis_password
       WEB_OPENAM_URL: ${WEB_OPENAM_URL}
       TZ: ${TZ:-Asia/Tokyo}
     secrets: [web_pg_connstr, web_redis_password]
     volumes:
       - ../../web:/var/www/html:ro
+      - php-socket:/var/run/php-fpm
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
     logging: *default-logging
     cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, CHOWN]
     security_opt: [no-new-privileges:true]
     read_only: true
     tmpfs:
@@ -312,9 +327,11 @@ services:
 
   # ---------------------------------------------------------------------
   nginx:
-    image: nginx:stable
+    build:
+      context: ../nginx
+      dockerfile: Dockerfile
     restart: unless-stopped
-    networks: [backend]
+    networks: [frontend]
     ports:
       - "80:80"
       - "443:443"
@@ -329,11 +346,12 @@ services:
       - ../../web:/var/www/html:ro
       - le-certs:/etc/letsencrypt:ro
       - acme-webroot:/var/www/certbot:ro
+      - php-socket:/var/run/php-fpm
     depends_on:
       - web
     logging: *default-logging
     cap_drop: [ALL]
-    cap_add: [NET_BIND_SERVICE]
+    cap_add: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN]
     security_opt: [no-new-privileges:true]
     read_only: true
     tmpfs:
@@ -364,7 +382,7 @@ services:
 
   # ---------------------------------------------------------------------
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:latest@sha256:efd719c99d83b060d9daefdcf00360461adf279f45ef5391f8d111892118753e
     restart: unless-stopped
     networks: [backend]
     extra_hosts:
@@ -391,7 +409,9 @@ services:
 
   # ---------------------------------------------------------------------
   grafana:
-    image: grafana/grafana:latest
+    build:
+      context: ../grafana
+      dockerfile: Dockerfile
     restart: unless-stopped
     networks: [backend]
     environment:
@@ -401,8 +421,8 @@ services:
     # GF_DATASOURCE_PG_PASSWORD: Grafana provisioning's ${VAR} interpolation
     # in datasources/pba.yml only reads real process env (no *_FILE support
     # there), so this one must be plain. Generated by `make secrets-init`
-    # from the same value as the `pba` PostgreSQL role's password (the
-    # datasource connects as `user: pba`) — never commit real values.
+    # from the dedicated SELECT-only `grafana` PostgreSQL role — never commit
+    # real values.
     env_file:
       - ./secrets/grafana.env
     secrets: [grafana_admin_password]
@@ -426,10 +446,10 @@ services:
 
   # ---------------------------------------------------------------------
   redis-exporter:
-    image: oliver006/redis_exporter:latest
+    image: oliver006/redis_exporter:latest@sha256:6ca518a72f30f7f576ef92963de1b91d3c3f5fd3aeac949f878bfda183587820
     restart: unless-stopped
     networks: [backend]
-    secrets: [redis_password]
+    secrets: [redis_exporter_password]
     entrypoint: ["/usr/local/bin/redis-exporter-entrypoint.sh"]
     volumes:
       - ./entrypoints/redis-exporter-entrypoint.sh:/usr/local/bin/redis-exporter-entrypoint.sh:ro
@@ -442,10 +462,12 @@ services:
 
   # ---------------------------------------------------------------------
   postgres-exporter:
-    image: prometheuscommunity/postgres-exporter:latest
+    build:
+      context: ../postgres-exporter
+      dockerfile: Dockerfile
     restart: unless-stopped
     networks: [backend]
-    secrets: [pg_root_password]
+    secrets: [postgres_exporter_dsn]
     entrypoint: ["/usr/local/bin/postgres-exporter-entrypoint.sh"]
     volumes:
       - ./entrypoints/postgres-exporter-entrypoint.sh:/usr/local/bin/postgres-exporter-entrypoint.sh:ro

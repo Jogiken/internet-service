@@ -25,8 +25,13 @@ table inet filter {
         ct state established,related accept
         iif lo accept
 
-        # IKEv2/IPsec
-        udp dport { 500, 4500 } accept
+		# IKEv2/IPsec
+		udp dport { 500, 4500 } accept
+		ip protocol esp accept
+
+		# Prometheus scrapes the host-network node exporter and pba-agent
+		# from this fixed user-defined Docker bridge.
+		iifname "vpn-backend0" tcp dport { 9100, 9101 } accept
 
         # SSH (restrict source if possible)
         tcp dport 22 accept
@@ -36,9 +41,18 @@ table inet filter {
         type filter hook forward priority filter;
         policy drop;
 
-        ct state established,related accept
-        # Allow VPN clients to reach the internet via ens3
-        ip saddr 100.64.1.0/24 oifname "ens3" accept
+		ct state established,related accept
+		# Container egress and explicitly published ingress. Docker still owns
+		# DNAT and its per-container rules; these accepts prevent this separate
+		# base chain's drop policy from overriding them.
+		iifname "vpn-backend0" accept
+		oifname "vpn-frontend0" tcp dport { 80, 443 } accept
+		# Host processes reach loopback-published controller/admin/RADIUS ports
+		# through Docker DNAT into the backend bridge.
+		oifname "vpn-backend0" tcp dport { 3000, 9090, 9102 } accept
+		oifname "vpn-backend0" udp dport 1812 accept
+		# Allow VPN clients to reach the internet via ens3
+		ip saddr 100.64.1.0/24 oifname "ens3" meta l4proto { tcp, udp } accept
     }
 
     chain output {

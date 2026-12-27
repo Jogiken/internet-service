@@ -16,14 +16,15 @@ server {
     listen [::]:80;
     server_name ${ACME_DOMAIN};
 
-    location /.well-known/acme-challenge/ {
+    location ^~ /.well-known/acme-challenge/ {
         root /var/www/certbot;
         default_type "text/plain";
         try_files $uri =404;
     }
 
     location / {
-        return 301 https://$host$request_uri;
+		# Never reflect an untrusted Host header into redirects.
+        return 301 https://${ACME_DOMAIN}$request_uri;
     }
 }
 
@@ -45,6 +46,9 @@ server {
     ssl_session_tickets off;
 
     add_header Strict-Transport-Security "max-age=63072000" always;
+	add_header X-Content-Type-Options "nosniff" always;
+	add_header X-Frame-Options "DENY" always;
+	add_header Referrer-Policy "no-referrer" always;
 
     root /var/www/html;
     index index.php;

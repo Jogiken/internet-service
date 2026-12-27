@@ -1,10 +1,9 @@
 # deploy/nginx/conf.d/http-only.conf.template
 #
 # Bootstrap config used ONLY before a Let's Encrypt certificate exists for
-# ${ACME_DOMAIN} (le-certs volume empty / first run). Serves the ACME HTTP-01
-# challenge AND the registration portal itself over plain HTTP so that:
-#   1. certbot can complete the initial `certonly --webroot` issuance, and
-#   2. the site is not completely down while waiting for that issuance.
+# ${ACME_DOMAIN} (le-certs volume empty / first run). It serves only the
+# ACME HTTP-01 challenge; all other paths return 503 so credentials can
+# never be submitted before TLS is available.
 #
 # Rendered via envsubst (${ACME_DOMAIN} is currently unused here but kept for
 # template symmetry with tls.conf.template and for log/debug messages) and
@@ -21,28 +20,14 @@ server {
 
     # ACME HTTP-01 challenge, served from the acme-webroot volume shared
     # with the certbot container.
-    location /.well-known/acme-challenge/ {
+    location ^~ /.well-known/acme-challenge/ {
         root /var/www/certbot;
         default_type "text/plain";
         try_files $uri =404;
     }
 
-    root /var/www/html;
-    index index.php;
-
     location / {
-        try_files $uri /index.php$is_args$args;
-    }
-
-    location ~ ^/index\.php$ {
-        include /etc/nginx/fastcgi-php.snippet;
-    }
-
-    # Nothing else should be served (no static PHP source, no dotfiles).
-    location ~ \.php$ {
-        return 404;
-    }
-    location ~ /\. {
-        deny all;
-    }
+		add_header Retry-After 300 always;
+		return 503;
+	}
 }

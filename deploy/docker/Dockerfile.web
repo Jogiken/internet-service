@@ -10,17 +10,45 @@
 # build metadata, no repo files besides this Dockerfile are copied in):
 #   docker build -f deploy/docker/Dockerfile.web -t pba-web .
 
-FROM php:8.3-fpm
-# TODO(ops): pin to digest before production (§9).
+FROM php:8.3-fpm@sha256:e436b5b6ce4a4e632f97a66ea0ea14c5d001e229e2adc5c8ed2f7b5b5fe5c989
+ARG PHPREDIS_VERSION=6.3.0
+ARG PHPREDIS_SHA256=0d5141f634bd1db6c1ddcda053d25ecf2c4fc1c395430d534fd3f8d51dd7f0b5
+
+# Match the primary group in the digest-pinned nginx image.  The shared
+# Unix socket can then be group-only instead of world-writable.
+RUN groupadd --system --gid 101 nginx
 
 RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends \
       libpq-dev \
+	  libonig-dev \
       $PHPIZE_DEPS \
- && docker-php-ext-install pgsql pdo_pgsql \
- && pecl install redis \
+	&& docker-php-ext-install -j"$(nproc)" pgsql pdo_pgsql mbstring \
+	&& cd /tmp \
+	&& pecl download "redis-${PHPREDIS_VERSION}" \
+	&& echo "${PHPREDIS_SHA256}  redis-${PHPREDIS_VERSION}.tgz" | sha256sum -c - \
+	&& pecl install "/tmp/redis-${PHPREDIS_VERSION}.tgz" \
  && docker-php-ext-enable redis \
- && apt-get purge -y --auto-remove $PHPIZE_DEPS \
- && rm -rf /var/lib/apt/lists/*
+	&& apt-mark manual libpq5 libonig5 \
+	&& apt-get purge -y --auto-remove $PHPIZE_DEPS libpq-dev libonig-dev libc6-dev linux-libc-dev \
+	&& rm -rf /var/lib/apt/lists/* "/tmp/redis-${PHPREDIS_VERSION}.tgz"
+
+RUN printf '%s\n' \
+	'display_errors=Off' \
+	'log_errors=On' \
+	'expose_php=Off' \
+	'session.use_strict_mode=1' \
+	'session.cookie_httponly=1' \
+	'session.cookie_secure=1' \
+	> /usr/local/etc/php/conf.d/zz-production.ini
+
+RUN printf '%s\n' \
+	'[www]' \
+	'listen = /var/run/php-fpm/php-fpm.sock' \
+	'listen.owner = www-data' \
+	'listen.group = nginx' \
+	'listen.mode = 0660' \
+	> /usr/local/etc/php-fpm.d/zz-listen.conf
 
 WORKDIR /var/www/html

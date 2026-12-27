@@ -20,6 +20,16 @@
 set -eu
 
 : "${ACME_DOMAIN:?ACME_DOMAIN must be set}"
+if [ "${#ACME_DOMAIN}" -gt 253 ]; then
+    echo "FATAL: ACME_DOMAIN is too long" >&2
+    exit 1
+fi
+case "$ACME_DOMAIN" in
+    *[!A-Za-z0-9.-]* | .* | *.)
+        echo "FATAL: ACME_DOMAIN has an invalid format" >&2
+        exit 1
+        ;;
+esac
 
 TEMPLATES=/etc/nginx/templates
 TARGET=/etc/nginx/conf.d/default.conf

@@ -60,9 +60,6 @@ func (c *Client) Close() error {
 
 // ListActiveSAs queries list-sas and returns all current IKE SAs that have
 // an EAP username and a virtual IP assigned.
-//
-// TODO: verify field names (remote-eap-id, vips) on a real charon instance.
-// Run: swanctl --list-sas --raw  after a test VPN connection.
 func (c *Client) ListActiveSAs(ctx context.Context) ([]SAInfo, error) {
 	msg := vici.NewMessage()
 	ms, err := c.session.StreamedCommandRequest("list-sas", "list-sa", msg)
@@ -154,9 +151,7 @@ func (c *Client) ConfirmSAGone(ctx context.Context, vpnIP string) (bool, error) 
 
 // Subscribe listens for child-updown events and sends them to the events channel.
 // It blocks until ctx is cancelled or an error occurs.
-//
-// TODO: verify event name and field values on a real charon instance.
-// Run: swanctl --listen  while connecting/disconnecting a client.
+// The event name and envelope follow strongSwan's VICI child-updown schema.
 func (c *Client) Subscribe(ctx context.Context, events chan<- VICIEvent) error {
 	if err := c.session.Subscribe("child-updown"); err != nil {
 		return fmt.Errorf("subscribe child-updown: %w", err)
@@ -177,8 +172,7 @@ func (c *Client) Subscribe(ctx context.Context, events chan<- VICIEvent) error {
 			continue
 		}
 
-		// "up" key is present in connect events, absent in disconnect events.
-		// TODO: verify this field name/value on a real charon instance.
+		// Per the VICI child-updown schema, "up" is set only for up events.
 		up := evt.Message.Get("up") != nil
 
 		select {
@@ -231,8 +225,6 @@ func RunWithReconnect(
 
 // extractSAInfo parses a VICI message for username and virtual IP.
 // The child-updown event wraps the IKE SA under its name as a key.
-//
-// TODO: verify field names (remote-eap-id, vips) on a real charon instance.
 func extractSAInfo(m *vici.Message) SAInfo {
 	if m == nil {
 		return SAInfo{}
@@ -254,9 +246,7 @@ func extractSAInfo(m *vici.Message) SAInfo {
 
 // extractFromMessage extracts username and VPN IP from an IKE SA message.
 //
-// TODO: confirm field names on a real charon instance:
-//   - "remote-eap-id": EAP username (may be "remote-id" for non-EAP auth)
-//   - "vips": []string list of assigned virtual IPs
+// Field names/types follow strongSwan's VICI list-sa/child-updown schema.
 func extractFromMessage(m *vici.Message) SAInfo {
 	var info SAInfo
 
@@ -266,12 +256,10 @@ func extractFromMessage(m *vici.Message) SAInfo {
 		info.IKEUniqueID = v
 	}
 
-	// Prefer EAP identity (EAP-MSCHAPv2); fall back to IKEv2 remote-id for
-	// certificate-authenticated clients where remote-eap-id is absent.
+	// This deployment authenticates via EAP-RADIUS. Fail closed if the
+	// authenticated EAP identity is absent instead of attributing traffic to
+	// the independently supplied IKE remote-id.
 	if v, ok := m.Get("remote-eap-id").(string); ok && v != "" {
-		info.Username = v
-	} else if v, ok := m.Get("remote-id").(string); ok && v != "" && net.ParseIP(v) == nil {
-		// Use remote-id only if it is not a bare IP address.
 		info.Username = v
 	}
 
@@ -283,7 +271,7 @@ func extractFromMessage(m *vici.Message) SAInfo {
 	// Confirmed field name from swanctl --list-sas --raw output.
 	if vips, ok := m.Get("remote-vips").([]string); ok {
 		for _, ipStr := range vips {
-			if ip := net.ParseIP(ipStr); ip != nil {
+			if ip := net.ParseIP(ipStr); ip != nil && ip.To4() != nil {
 				info.VpnIP = ip.String()
 				break
 			}
