@@ -20,3 +20,6 @@ deploy/docker/config.yaml
 # OS / editor cruft
 .DS_Store
 *.swp
+
+# 学内ネットワークの情報を含むため、公開リポジトリには入れない
+/docs/redesign.md
