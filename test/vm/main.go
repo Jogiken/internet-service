@@ -29,7 +29,7 @@ func logf(format string, args ...any) {
 
 func main() {
 	run := flag.String("run", "", "この正規表現に合うテストだけを動かす（go test の -run と同じ）")
-	timeout := flag.Duration("timeout", 10*time.Minute, "VM の起動からテストの終了までの制限時間")
+	timeout := flag.Duration("timeout", 5*time.Minute, "VM の起動からテストの終了までの制限時間")
 	logDir := flag.String("logs", "", "ログを置く新しいディレクトリ（既定は一時ディレクトリで、成功したら消す）")
 	flag.Parse()
 	packages := flag.Args()
@@ -175,7 +175,9 @@ func qemuCommand(goos, goarch, imagePath, seed, logDir string) ([]string, error)
 		"-nodefaults", "-display", "none", "-no-reboot",
 		"-serial", "file:"+filepath.Join(logDir, "console.log"),
 		// 書き込みは QEMU の一時ファイルに入り、終了すると消える。
-		"-drive", "if=virtio,format=qcow2,snapshot=on,file="+imagePath,
+		"-drive", "if=none,id=disk,format=qcow2,snapshot=on,file="+imagePath,
+		// 指定しないと、amd64 の BIOS は設定用のディスクから起動しようとして止まる。
+		"-device", "virtio-blk-pci,drive=disk,bootindex=0",
 		// cloud-init は CIDATA という名前のディスクから設定を読む。
 		"-blockdev", "driver=vvfat,node-name=seed,read-only=on,label=CIDATA,dir="+seed,
 		"-device", "virtio-blk-pci,drive=seed",
