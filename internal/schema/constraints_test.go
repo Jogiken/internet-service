@@ -85,7 +85,7 @@ const (
 	reservationOpen   = "vpn_ip_reservations_open"
 
 	sessionReservation = "vpn_sessions_reservation_id_key"
-	sessionFK          = "vpn_sessions_reservation_id_fkey"
+	sessionFK          = "vpn_sessions_reservation_id_node_id_username_vpn_ip_fkey"
 	sessionName        = "vpn_sessions_username_check"
 	sessionVPNIP       = "vpn_sessions_vpn_ip_check"
 	sessionPublicIP    = "vpn_sessions_public_ip_check"
@@ -109,6 +109,8 @@ func TestConstraints(t *testing.T) {
 	// 同じく、まだ終わっていないセッション。
 	open := []stmt{reservation(1, nil), reservation(2, nil), session(1, nil)}
 	one := []stmt{reservation(1, nil)}
+	// VPN IP を release した後、同じものを予約 2 で渡した状態。
+	reused := []stmt{reservation(1, cols{"released_at": at(2)}), reservation(2, cols{"vpn_ip": "192.0.2.1", "reserved_at": at(2)})}
 
 	cases := []struct {
 		name  string
@@ -155,7 +157,14 @@ func TestConstraints(t *testing.T) {
 		// vpn_sessions: 列の値
 		{"session", one, session(1, nil), ""},
 		{"session: no reservation", nil, session(1, nil), sessionFK},
-		{"session: reservation used twice", ended, session(2, cols{"reservation_id": 1, "started_at": at(3)}), sessionReservation},
+		{"session: reservation used twice", ended, session(2, cols{"reservation_id": 1, "vpn_ip": "192.0.2.1", "started_at": at(3)}), sessionReservation},
+		{"session: other node than reserved", one, session(1, cols{"node_id": "vpn-2"}), sessionFK},
+		{"session: other name than reserved", one, session(1, cols{"username": "bob"}), sessionFK},
+		{"session: other VPN IP than reserved", one, session(1, cols{"vpn_ip": "192.0.2.9"}), sessionFK},
+		{"session: values of another reservation", ended, session(2, cols{"vpn_ip": "192.0.2.1", "started_at": at(3)}), sessionFK},
+		{"session: name changed later", ended, stmt{sql: `UPDATE vpn_sessions SET username = 'bob'`}, sessionFK},
+		{"session: reserved name changed later", ended, stmt{sql: `UPDATE vpn_ip_reservations SET username = 'bob' WHERE id = 1`}, sessionFK},
+		{"session: reservation released later", ended, stmt{sql: `UPDATE vpn_ip_reservations SET released_at = reserved_at WHERE id = 1`}, ""},
 		{"session: reservation still referenced", ended, stmt{sql: `DELETE FROM vpn_ip_reservations WHERE id = 1`}, sessionFK},
 		{"session: bad name", one, session(1, cols{"username": "a b"}), sessionName},
 		{"session: masked VPN IP", one, session(1, cols{"vpn_ip": "192.0.2.1/24"}), sessionVPNIP},
@@ -191,9 +200,12 @@ func TestConstraints(t *testing.T) {
 			stmt{sql: `UPDATE vpn_sessions SET ended_at = NULL WHERE id = 1`}, sessionOwner},
 
 		// vpn_sessions: 同じ VPN IP の終わっていないセッションは 1 つだけ
-		{"session: same VPN IP, open", open, session(2, cols{"vpn_ip": "192.0.2.1", "port_start": 2048, "port_end": 3071}), sessionOpen},
-		{"session: same VPN IP after end", ended, session(2, cols{"vpn_ip": "192.0.2.1", "started_at": at(2)}), ""},
-		{"session: same VPN IP on another node", open,
+		{"session: same VPN IP, open", append(slices.Clone(reused), session(1, nil)),
+			session(2, cols{"vpn_ip": "192.0.2.1", "port_start": 2048, "port_end": 3071}), sessionOpen},
+		{"session: same VPN IP after end", append(slices.Clone(reused), session(1, cols{"gone_at": at(2), "ended_at": at(2)})),
+			session(2, cols{"vpn_ip": "192.0.2.1", "started_at": at(2)}), ""},
+		{"session: same VPN IP on another node",
+			[]stmt{reservation(1, nil), reservation(2, cols{"vpn_ip": "192.0.2.1", "node_id": "vpn-2"}), session(1, nil)},
 			session(2, cols{"vpn_ip": "192.0.2.1", "node_id": "vpn-2", "port_start": 2048, "port_end": 3071}), ""},
 
 		// session_endpoints
@@ -226,7 +238,7 @@ func TestConstraints(t *testing.T) {
 	}
 
 	// 制約を足したのにテストを書き忘れると、ここで失敗する。
-	// 自動で振られる id の主キーは、重なりようがないので除く。
+	// 自動で振られる id を含む主キーと一意制約は、重なりようがないので除く。
 	for _, name := range queryStrings(t, conn, `
 		SELECT conname::text FROM pg_constraint
 		 WHERE connamespace = 'public'::regnamespace AND conrelid <> 'schema_migrations'::regclass
@@ -236,7 +248,7 @@ func TestConstraints(t *testing.T) {
 		 WHERE c.relnamespace = 'public'::regnamespace AND i.indisunique AND i.indrelid <> 'schema_migrations'::regclass
 		EXCEPT
 		SELECT c.conname::text FROM pg_constraint c JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
-		 WHERE c.contype = 'p' AND a.attidentity <> ''`) {
+		 WHERE c.contype IN ('p', 'u') AND a.attidentity <> ''`) {
 		if !covered[name] {
 			t.Errorf("no test case is rejected by %s", name)
 		}

@@ -28,7 +28,8 @@ CREATE TABLE vpn_ip_reservations (
     release_reason text,                   -- disconnected / expired / recovered
     CHECK (family(vpn_ip) = 4 AND masklen(vpn_ip) = 32),
     CHECK (activated_at IS NULL OR activated_at >= reserved_at),
-    CHECK (released_at  IS NULL OR released_at  >= reserved_at)
+    CHECK (released_at  IS NULL OR released_at  >= reserved_at),
+    UNIQUE (id, node_id, username, vpn_ip)   -- vpn_sessions の外部キーが参照する
 );
 -- release されていない VPN IP は二重に渡せない
 CREATE UNIQUE INDEX vpn_ip_reservations_open
@@ -38,8 +39,8 @@ CREATE UNIQUE INDEX vpn_ip_reservations_open
 -- 割当状態と Abuse 記録を兼ねる。
 CREATE TABLE vpn_sessions (
     id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    reservation_id bigint    NOT NULL UNIQUE REFERENCES vpn_ip_reservations (id),
-    -- 予約からの写し
+    reservation_id bigint    NOT NULL UNIQUE,
+    -- 予約からの写し。違う値は下の外部キーが拒否する
     node_id      text        NOT NULL,
     username     text        NOT NULL CHECK (username ~ '^[A-Za-z0-9._@-]{1,64}$'),
     vpn_ip       inet        NOT NULL,
@@ -55,6 +56,8 @@ CREATE TABLE vpn_sessions (
     CHECK (family(vpn_ip) = 4 AND masklen(vpn_ip) = 32),
     CHECK (family(public_ip) = 4 AND masklen(public_ip) = 32),
     CHECK (port_start >= 1024 AND port_end BETWEEN port_start AND 65535),  -- well-known port は渡さない
+    FOREIGN KEY (reservation_id, node_id, username, vpn_ip)
+        REFERENCES vpn_ip_reservations (id, node_id, username, vpn_ip),
     CHECK (gone_at  IS NULL OR gone_at >= started_at),
     CHECK (ended_at IS NULL OR (gone_at IS NOT NULL AND ended_at >= gone_at)),
 
