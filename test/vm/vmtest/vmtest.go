@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 )
 
@@ -47,6 +49,38 @@ func (ns NS) Run(t testing.TB, args ...string) string {
 	return run(t, ns.Command(args...))
 }
 
+// Do は、名前空間の中で f を動かす。f の中で開いたソケットは、f が終わった後も
+// その名前空間に属する。f は別の goroutine で動くので、中で t.Fatal を呼ばない。
+func (ns NS) Do(f func()) error {
+	done := make(chan error, 1)
+	go func() {
+		// 解除せずに終わることで、名前空間を変えたスレッドを使い回させない。
+		runtime.LockOSThread()
+		err := ns.enter()
+		if err == nil {
+			f()
+		}
+		done <- err
+	}()
+	return <-done
+}
+
+// enter は、今のスレッドを名前空間に移す。
+func (ns NS) enter() error {
+	// amd64 の syscall パッケージには setns の番号がなく、Mac でのビルドには CLONE_NEWNET がない。
+	const cloneNewNet = 0x40000000
+	setns := map[string]uintptr{"amd64": 308, "arm64": 268}[runtime.GOARCH]
+	file, err := os.Open("/run/netns/" + string(ns))
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if _, _, errno := syscall.Syscall(setns, file.Fd(), cloneNewNet, 0); errno != 0 {
+		return fmt.Errorf("setns %s: %w", ns, errno)
+	}
+	return nil
+}
+
 // Nft は、名前空間に nftables のルールを読み込む。
 func (ns NS) Nft(t testing.TB, ruleset string) {
 	t.Helper()
@@ -68,6 +102,7 @@ func (ns NS) Ping(t testing.TB, addr string) bool {
 }
 
 // End は、2 つの名前空間をつなぐ線の片側。Addr は 192.0.2.1/24 の形で書く。
+// 空なら、アドレスを付けない。
 type End struct {
 	NS    NS
 	Iface string
@@ -80,7 +115,9 @@ func Connect(t testing.TB, a, b End) {
 	run(t, exec.Command("ip", "link", "add", a.Iface, "netns", string(a.NS),
 		"type", "veth", "peer", "name", b.Iface, "netns", string(b.NS)))
 	for _, end := range []End{a, b} {
-		end.NS.Run(t, "ip", "addr", "add", end.Addr, "dev", end.Iface)
+		if end.Addr != "" {
+			end.NS.Run(t, "ip", "addr", "add", end.Addr, "dev", end.Iface)
+		}
 		end.NS.Run(t, "ip", "link", "set", end.Iface, "up")
 	}
 }

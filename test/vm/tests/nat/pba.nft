@@ -1,0 +1,47 @@
+# 設計どおりの ip pba テーブル。値を変えたり行を外したりする試験は、Go の側で書き換える。
+table ip pba {
+	set leased {
+		type ipv4_addr
+	}
+	set conn_limit {
+		type ipv4_addr
+		size 65535
+		flags dynamic
+	}
+	# プライベートアドレスとリンクローカル
+	set blocked_dst {
+		type ipv4_addr
+		flags interval
+		auto-merge
+		elements = { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12,
+			192.168.0.0/16 }
+	}
+	map snat_map {
+		type ipv4_addr : interval ipv4_addr . inet_service
+		# 100.64.1.10 comment "s=9001" : 203.0.113.32 . 1024-2047
+	}
+	chain forward {
+		type filter hook forward priority filter - 10; policy accept;
+		# IPsec を通っていないのに VPN のアドレスを名乗る通信
+		ip saddr 100.64.0.0/16 meta ipsec missing drop
+		# 割当のない通信
+		ip saddr 100.64.0.0/16 ip saddr != @leased drop
+		# 利用者どうし、OpenStack のメタデータなど
+		ip saddr 100.64.0.0/16 ip daddr @blocked_dst reject with icmp admin-prohibited
+		# 出口は外部側だけ。イントラ側へは、宛先が何であっても出さない
+		ip saddr 100.64.0.0/16 oifname != "eth0" drop
+		# 1 人あたりの同時接続数の上限
+		ip saddr 100.64.0.0/16 ct state new add @conn_limit { ip saddr ct count over 8192 } drop
+		# 公開側へは、ポートで利用者を特定できる TCP / UDP と、その通信に関する ICMP エラーだけ
+		ip saddr 100.64.0.0/16 oifname "eth0" meta l4proto != { tcp, udp } ct state != related drop
+		# トンネル内で断片化しないようにする。1360 は MTU 1500 の場合（MTU - 140）
+		ip saddr 100.64.0.0/16 tcp flags syn tcp option maxseg size > 1360 tcp option maxseg size set 1360
+		ip daddr 100.64.0.0/16 tcp flags syn tcp option maxseg size > 1360 tcp option maxseg size set 1360
+		# ここまで残った通信に印を付ける。ホスト側は印のあるものだけ転送する
+		ip saddr 100.64.0.0/16 meta mark set 0x1
+	}
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		oifname "eth0" meta l4proto { tcp, udp } snat ip to ip saddr map @snat_map
+	}
+}
