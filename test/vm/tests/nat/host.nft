@@ -1,0 +1,15 @@
+# ホスト側の設定のうち、口が 1 つの構成で、利用者の通信の転送に関係する部分。
+table inet pba_host {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iif lo accept
+		ct state established,related accept
+		meta l4proto esp accept
+	}
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+		ip daddr 100.64.0.0/16 rt ipsec missing drop
+		meta mark 0x1 oifname "eth0" accept
+		ip daddr 100.64.0.0/16 iifname "eth0" ct state established,related accept
+	}
+}
